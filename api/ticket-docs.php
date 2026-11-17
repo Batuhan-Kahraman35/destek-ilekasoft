@@ -70,6 +70,15 @@ function buildActions(string $apiEndpoint): array
             'aciklama' => 'Ticket detayini dondurur.'
         ],
         [
+            'action' => 'update_status',
+            'method' => 'POST',
+            'endpoint' => $apiEndpoint,
+            'zorunlu_alanlar' => ['action', 'ticket_id', 'durum_id', 'eposta (kaynaga sabit kullanici atanmamissa)'],
+            'opsiyonel_alanlar' => [],
+            'icerik_tipi' => ['application/json'],
+            'aciklama' => 'Ticket durumunu degistirir (orn. Cozuldu). Yalniz ticket_meta cevabinda api_izinli = 1 olan durumlar secilebilir. Ticket zaten o durumdaysa degisti = false doner.'
+        ],
+        [
             'action' => 'ticket_messages',
             'method' => 'POST',
             'endpoint' => $apiEndpoint,

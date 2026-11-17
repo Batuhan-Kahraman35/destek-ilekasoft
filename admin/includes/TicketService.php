@@ -684,6 +684,59 @@ class TicketService
         return $ticket;
     }
 
+    /**
+     * API (update_status): entegre projenin kendi ticket'ının durumunu değiştirir.
+     * Yalnız Ticket_Durumlar_api_izinli = 1 olan durumlara geçiş yapılabilir.
+     * Erişim kontrolü çağıran tarafta ticketDetayGetir ile yapılmış olmalı.
+     */
+    public function ticketDurumGuncelle(int $ticketId, int $durumId, int $islemKullaniciId): array
+    {
+        $durum = $this->db->fetchOne(
+            "SELECT Ticket_Durumlar_id, Ticket_Durumlar_ad, Ticket_Durumlar_kapatma_durumu
+             FROM Ticket_Durumlar
+             WHERE Ticket_Durumlar_id = ? AND Ticket_Durumlar_api_izinli = 1 AND Durum = 1",
+            [$durumId]
+        );
+        if (!$durum) {
+            throw new InvalidArgumentException('Bu durum API ile seçilemez. İzinli durumlar için ticket_meta kullanın.');
+        }
+
+        $eski = $this->db->fetchOne(
+            "SELECT t.Tickets_durum_id, d.Ticket_Durumlar_ad
+             FROM Tickets t
+             INNER JOIN Ticket_Durumlar d ON d.Ticket_Durumlar_id = t.Tickets_durum_id
+             WHERE t.Tickets_id = ?",
+            [$ticketId]
+        );
+
+        $sonuc = [
+            'ticket_id' => $ticketId,
+            'eski_durum_id' => (int)($eski['Tickets_durum_id'] ?? 0),
+            'eski_durum_ad' => $eski['Ticket_Durumlar_ad'] ?? null,
+            'durum_id' => (int)$durum['Ticket_Durumlar_id'],
+            'durum_ad' => $durum['Ticket_Durumlar_ad'],
+            'degisti' => (int)($eski['Tickets_durum_id'] ?? 0) !== (int)$durum['Ticket_Durumlar_id'],
+        ];
+
+        if (!$sonuc['degisti']) {
+            return $sonuc;
+        }
+
+        $now = app_now();
+        $update = [
+            'Tickets_durum_id' => (int)$durum['Ticket_Durumlar_id'],
+            'GuncelleyenKullanici' => $islemKullaniciId,
+            'GuncellemeTarihi' => $now,
+        ];
+        if ($durum['Ticket_Durumlar_kapatma_durumu']) {
+            $update['Tickets_kapanis_tarihi'] = $now;
+            $update['Tickets_musteri_cevap_var'] = 0;
+        }
+        $this->db->update('Tickets', $update, ['Tickets_id' => $ticketId]);
+
+        return $sonuc;
+    }
+
     public function ticketListele(int $kaynakId, int $kullaniciId): array
     {
         return $this->db->fetchAll(
@@ -770,7 +823,8 @@ class TicketService
         );
 
         $durumlar = $this->db->fetchAll(
-            "SELECT Ticket_Durumlar_id AS id, Ticket_Durumlar_ad AS ad, Ticket_Durumlar_renk AS renk, Ticket_Durumlar_kapatma_durumu AS kapatma
+            "SELECT Ticket_Durumlar_id AS id, Ticket_Durumlar_ad AS ad, Ticket_Durumlar_renk AS renk, Ticket_Durumlar_kapatma_durumu AS kapatma,
+                    Ticket_Durumlar_api_izinli AS api_izinli
              FROM Ticket_Durumlar
              WHERE Durum = 1
              ORDER BY Ticket_Durumlar_sira ASC"

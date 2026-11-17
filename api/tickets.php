@@ -166,7 +166,7 @@ try {
     }
 
     $kaynakId = (int)$kaynak['Ticket_Kaynak_id'];
-    $gecerliActionlar = ['create_ticket', 'reply_ticket', 'list_tickets', 'ticket_detail', 'ticket_meta'];
+    $gecerliActionlar = ['create_ticket', 'reply_ticket', 'list_tickets', 'ticket_detail', 'ticket_meta', 'update_status'];
 
     if (!in_array($action, $gecerliActionlar, true)) {
         throw new Exception('Geçersiz işlem.');
@@ -284,13 +284,17 @@ try {
         ]);
     }
 
-    // ─── ticket_detail & reply_ticket: ticket_id zorunlu ───
+    // ─── ticket_detail, reply_ticket, update_status: ticket_id zorunlu ───
     $validator = new Validator($payload);
     $validator->required('ticket_id', "Root seviyesinde 'ticket_id' alanı zorunludur.");
     $validator->numeric('ticket_id', "'ticket_id' alanı sayısal olmalıdır.");
     $validator->min('ticket_id', 1, "'ticket_id' alanı 1 veya daha büyük olmalıdır.");
     if ($action === 'reply_ticket') {
         $validator->required('mesaj', "Root seviyesinde 'mesaj' alanı zorunludur.");
+    }
+    if ($action === 'update_status') {
+        $validator->required('durum_id', "Root seviyesinde 'durum_id' alanı zorunludur.");
+        $validator->numeric('durum_id', "'durum_id' alanı sayısal olmalıdır.");
     }
 
     if ($validator->hasErrors()) {
@@ -334,6 +338,16 @@ try {
             'success' => true,
             'message' => 'Mesaj gönderildi.',
             'data' => $mesajSonuc,
+        ]);
+    }
+
+    if ($action === 'update_status') {
+        $sonuc = $service->ticketDurumGuncelle($ticketId, (int)$payload['durum_id'], $dahiliKullaniciId);
+
+        apiResponse([
+            'success' => true,
+            'message' => $sonuc['degisti'] ? 'Durum güncellendi.' : 'Ticket zaten bu durumda.',
+            'data' => $sonuc,
         ]);
     }
 

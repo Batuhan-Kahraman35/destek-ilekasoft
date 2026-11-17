@@ -56,6 +56,14 @@ $canliTicketler = $db->fetchAll(
              AND ISNULL(t.Tickets_kaynak_id, 0) > 0
          ORDER BY t.OlusturmaTarihi DESC"
 );
+
+// update_status örneği: API ile seçilebilen ilk durum
+$apiDurum = $db->fetchOne(
+        "SELECT TOP 1 Ticket_Durumlar_id FROM Ticket_Durumlar
+         WHERE Ticket_Durumlar_api_izinli = 1 AND Durum = 1
+         ORDER BY Ticket_Durumlar_sira ASC"
+);
+$apiDurumId = $apiDurum ? (int)$apiDurum['Ticket_Durumlar_id'] : null;
 ?>
 <!DOCTYPE html>
 <html lang="tr">
@@ -173,6 +181,8 @@ $canliTicketler = $db->fetchAll(
                                         <option value="ticket_detail">ticket_detail</option>
                                         <option value="ticket_messages">ticket_messages</option>
                                         <option value="ticket_meta">ticket_meta</option>
+                                        <option value="list_tickets">list_tickets</option>
+                                        <option value="update_status">update_status</option>
                                     </select>
                                 </div>
                                 <div class="col-12 col-md-4">
@@ -376,6 +386,15 @@ $canliTicketler = $db->fetchAll(
                                             Ticket_Mesajlar + Tickets + kullanicilar
                                         </td>
                                     </tr>
+                                    <tr>
+                                        <td><span class="badge text-bg-primary">update_status</span></td>
+                                        <td>
+                                            Tickets
+                                        </td>
+                                        <td>
+                                            Tickets_durum_id, GuncelleyenKullanici, GuncellemeTarihi; kapatan durumda Tickets_kapanis_tarihi, Tickets_musteri_cevap_var
+                                        </td>
+                                    </tr>
                                 </tbody>
                             </table>
                         </div>
@@ -425,6 +444,11 @@ $canliTicketler = $db->fetchAll(
                                         <td>ticket_id bulunamadı veya erişim yok</td>
                                         <td><code>{"success":false,"message":"Gönderilen verilerde eksik veya hatalı alanlar var.","errors":{"ticket_id":"Root seviyesinde 'ticket_id' alanı zorunludur."}}</code><br><br>Veya (Ticket yoksa):<br><code>{"success":false,"message":"Ticket bulunamadı."}</code></td>
                                         <td>ticket_id, kaynak ve kullanıcı uyumunu kontrol edin; ticket aktif olmalıdır.</td>
+                                    </tr>
+                                    <tr>
+                                        <td>update_status: durum API ile seçilemiyor</td>
+                                        <td><code>{"success":false,"message":"Bu durum API ile seçilemez. İzinli durumlar için ticket_meta kullanın."}</code></td>
+                                        <td>ticket_meta cevabında <code>api_izinli = 1</code> olan bir durum_id gönderin. İzinler Ticket Tanımları › Durumlar ekranından verilir.</td>
                                     </tr>
                                 </tbody>
                             </table>
@@ -480,6 +504,18 @@ $canliTicketler = $db->fetchAll(
                             </div>
                             <div class="card-body">
                                 <div class="doc-code" id="codeList"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="col-12 col-lg-6">
+                        <div class="card h-100">
+                            <div class="card-header d-flex justify-content-between align-items-center">
+                                <h5 class="card-title mb-0"><i class="bi bi-check2-circle me-1"></i> update_status Örneği</h5>
+                                <button class="btn btn-outline-secondary btn-sm" onclick="copyCode('codeStatus')"><i class="bi bi-clipboard me-1"></i>Kopyala</button>
+                            </div>
+                            <div class="card-body">
+                                <div class="doc-code" id="codeStatus"></div>
                             </div>
                         </div>
                     </div>
@@ -548,6 +584,7 @@ $canliTicketler = $db->fetchAll(
 <script>
 const KAYNAKLAR = <?= json_encode($kaynaklar, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
 const CANLI_TICKETLER = <?= json_encode($canliTicketler, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+const API_DURUM_ID = <?= json_encode($apiDurumId) ?>;
 const endpointData = [
     {
         action: 'create_ticket',
@@ -583,6 +620,13 @@ const endpointData = [
         url: '/api/tickets.php',
         required: 'action',
         description: 'Aktif kategori, öncelik ve durum listelerini döndürür. create_ticket öncesi kullanılması önerilir.'
+    },
+    {
+        action: 'update_status',
+        method: 'POST',
+        url: '/api/tickets.php',
+        required: 'action, ticket_id, eposta, durum_id',
+        description: 'Ticket durumunu değiştirir (ör. Çözüldü). Yalnız ticket_meta\'da api_izinli = 1 olan durumlar seçilebilir.'
     }
 ];
 
@@ -639,6 +683,7 @@ function renderOrnekKodlar() {
         $('#codeReply').text('');
         $('#codeDetail').text('');
         $('#codeList').text('');
+        $('#codeStatus').text('');
         $('#headerCode').text('');
         $('#seciliTicketBilgi').text('Seçili kaynak bulunamadı.');
         return;
@@ -717,6 +762,15 @@ function renderOrnekKodlar() {
     $('#codeReply').text(JSON.stringify(replyPayloadObj, null, 2));
     $('#codeList').text(JSON.stringify(listPayload, null, 2));
     $('#codeDetail').text(JSON.stringify(detailPayload, null, 2));
+
+    // update_status: ticket_id + eposta + durum_id (ticket_meta'da api_izinli = 1 olan)
+    const statusPayload = {
+        action: 'update_status',
+        ticket_id: ticketId,
+        eposta: eposta,
+        durum_id: API_DURUM_ID
+    };
+    $('#codeStatus').text(JSON.stringify(statusPayload, null, 2));
 
     $('#headerCode').text(
         'POST ' + endpoint + '\n'

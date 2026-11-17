@@ -46,6 +46,7 @@ function durumKapatmaAlanlari(string $prefix): array
         "{$prefix}_kapatma_durumu"       => $kapatir ? 1 : 0,
         "{$prefix}_otokapat_son_biz"     => !$kapatir && intval($_POST['otokapat_son_biz'] ?? 0) === 1 ? 1 : 0,
         "{$prefix}_otokapat_son_musteri" => !$kapatir && intval($_POST['otokapat_son_musteri'] ?? 0) === 1 ? 1 : 0,
+        "{$prefix}_api_izinli"           => intval($_POST['api_izinli'] ?? 0) === 1 ? 1 : 0,
     ];
 }
 
@@ -471,6 +472,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             Bu durum kapalı sayılır (ticket'ı sonlandırır)
                         </label>
                     </div>
+                    <div class="form-check form-switch">
+                        <input class="form-check-input" type="checkbox" role="switch" id="form-api-izinli" name="api_izinli" value="1">
+                        <label class="form-check-label" for="form-api-izinli">
+                            Entegre projeler API ile bu duruma geçirebilir (<code>update_status</code>)
+                        </label>
+                    </div>
                 </div>
 
                 <!-- Durum'a özel: Otomatik kapatma (cron: ticket_otomatik_kapat) -->
@@ -693,7 +700,8 @@ function loadListe() {
                 ikon ? `<i class="${escHtml(ikon)} me-1"></i><span class="text-muted small">${escHtml(ikon)}</span>` : '<span class="text-muted">-</span>',
                 `<span class="renk-onizleme" style="background:${escHtml(renk)}"></span> <span class="renk-kod text-muted">${escHtml(renk)}</span>`,
                 sira,
-                kapatir ? '<span class="badge text-bg-warning">Kapatır</span>' : '<span class="text-muted">-</span>',
+                (kapatir ? '<span class="badge text-bg-warning">Kapatır</span>' : '<span class="text-muted">-</span>')
+                    + (row[prefix + '_api_izinli'] == 1 ? ' <span class="badge text-bg-info" title="API ile seçilebilir">API</span>' : ''),
                 otokapatRozet(row[prefix + '_otokapat_son_biz'] == 1, row[prefix + '_otokapat_son_musteri'] == 1),
                 kullanim > 0
                     ? `<span class="badge text-bg-secondary">${kullanim}</span>`
@@ -788,6 +796,7 @@ function formTemizle() {
     $('#form-ikon').val('');
     $('#form-kapatma').prop('checked', false);
     $('#form-otokapat-biz, #form-otokapat-musteri').prop('checked', false);
+    $('#form-api-izinli').prop('checked', false);
 }
 
 function duzenle(id) {
@@ -809,6 +818,7 @@ function duzenle(id) {
     $('#form-kapatma').prop('checked', row[prefix + '_kapatma_durumu'] == 1);
     $('#form-otokapat-biz').prop('checked', row[prefix + '_otokapat_son_biz'] == 1);
     $('#form-otokapat-musteri').prop('checked', row[prefix + '_otokapat_son_musteri'] == 1);
+    $('#form-api-izinli').prop('checked', row[prefix + '_api_izinli'] == 1);
 
     $('#modal-baslik').text(TIPLER[aktifTip].tekil + ' Düzenle');
     modalAlanlarGoster(aktifTip);
@@ -834,7 +844,8 @@ function kaydet() {
         ikon:           $('#form-ikon').val().trim(),
         kapatma_durumu:       $('#form-kapatma').is(':checked') ? 1 : 0,
         otokapat_son_biz:     $('#form-otokapat-biz').is(':checked') ? 1 : 0,
-        otokapat_son_musteri: $('#form-otokapat-musteri').is(':checked') ? 1 : 0
+        otokapat_son_musteri: $('#form-otokapat-musteri').is(':checked') ? 1 : 0,
+        api_izinli:           $('#form-api-izinli').is(':checked') ? 1 : 0
     }, function (res) {
         if (res.success) {
             bootstrap.Modal.getInstance(document.getElementById('modalForm')).hide();
