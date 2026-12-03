@@ -56,9 +56,9 @@ function buildActions(string $apiEndpoint): array
             'method' => 'POST',
             'endpoint' => $apiEndpoint,
             'zorunlu_alanlar' => ['action', 'ticket_id', 'kullanici.kaynak_kullanici_id', 'mesaj'],
-            'opsiyonel_alanlar' => ['dosyalar[]', 'ekler[] (JSON/base64)'],
+            'opsiyonel_alanlar' => ['ic_not (1 = ic not)', 'dosyalar[]', 'ekler[] (JSON/base64)'],
             'icerik_tipi' => ['application/json', 'multipart/form-data'],
-            'aciklama' => 'Mevcut ticketa cevap yazilir. multipart/form-data icin dosyalar[], JSON icin ekler[] (base64) desteklenir. Basarili response data icinde ek_sayisi ve ekler doner.'
+            'aciklama' => 'Mevcut ticketa cevap yazilir. ic_not = 1 gonderilirse mesaj yalniz ekibe gorunen ic not olarak kaydedilir; ticket durumu degismez, bildirim gitmez. multipart/form-data icin dosyalar[], JSON icin ekler[] (base64) desteklenir. Basarili response data icinde ek_sayisi ve ekler doner.'
         ],
         [
             'action' => 'ticket_detail',

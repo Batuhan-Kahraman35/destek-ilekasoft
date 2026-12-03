@@ -325,6 +325,8 @@ try {
             'mesaj' => $payload['mesaj'] ?? '',
             'dosyalar' => $dosyalar,
             'yazan_kullanici_id' => $dahiliKullaniciId,
+            // ic_not = 1: yalnız ekip görür; ticket durumu değişmez, bildirim gitmez
+            'ic_not' => !empty($payload['ic_not']),
             'mesaj_kaynak' => 'api',
             'islem_kullanici_id' => $dahiliKullaniciId,
         ]);
