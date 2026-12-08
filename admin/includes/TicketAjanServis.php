@@ -642,7 +642,9 @@ function komutDetay(Database $db, int $ticketId, string $vhostRoot, ?array $ajan
         "SELECT g.Ticket_Gorevler_id AS gorev_id,
                 g.Ticket_Gorevler_baslik AS baslik,
                 g.Ticket_Gorevler_aciklama AS aciklama,
+                d.Ticket_Durumlar_id AS durum_id,
                 d.Ticket_Durumlar_ad AS durum,
+                CAST(ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) AS BIT) AS kapatma,
                 LTRIM(RTRIM(ISNULL(k.kullanici_ad, '') + ' ' + ISNULL(k.kullanici_soyad, ''))) AS atanan,
                 CONVERT(VARCHAR(16), g.Ticket_Gorevler_hatirlatma_tarihi, 120)          AS hatirlatma_tarihi,
                 CONVERT(VARCHAR(16), g.Ticket_Gorevler_hatirlatma_gonderim_tarihi, 120) AS hatirlatma_gonderim_tarihi,
@@ -656,7 +658,8 @@ function komutDetay(Database $db, int $ticketId, string $vhostRoot, ?array $ajan
         [$ticketId]
     ) ?: [];
     foreach ($gorevler as &$g) {
-        $g['alicilar'] = $g['hatirlatma_tarihi'] ? GorevHatirlatma::alicilariGetir($db, (int)$g['gorev_id']) : [];
+        $g['kapatma']  = (bool)$g['kapatma'];
+        $g['alicilar'] =$g['hatirlatma_tarihi'] ? GorevHatirlatma::alicilariGetir($db, (int)$g['gorev_id']) : [];
     }
     unset($g);
 
@@ -1405,5 +1408,266 @@ function komutGorevErtele(Database $db, int $ticketId, array $ajan, array $secen
     }
 
     return ['onizleme' => false, 'plan' => $plan];
+}
+
+/**
+ * Ticket'a ait aktif gorevi getirir (durum adi, kapatma bilgisi ve atanan adiyla).
+ */
+function gorevGetir(Database $db, int $ticketId, int $gorevId): array
+{
+    if ($gorevId <= 0) throw new Exception('--gorev=ID zorunlu.');
+
+    $gorev = $db->fetchOne(
+        "SELECT g.Ticket_Gorevler_id, g.Ticket_Gorevler_baslik, g.Ticket_Gorevler_aciklama,
+                g.Ticket_Gorevler_atanan_id, g.Ticket_Gorevler_durum_id,
+                CONVERT(VARCHAR(16), g.Ticket_Gorevler_hatirlatma_tarihi, 120)          AS hatirlatma_tarihi,
+                CONVERT(VARCHAR(16), g.Ticket_Gorevler_hatirlatma_gonderim_tarihi, 120) AS hatirlatma_gonderim_tarihi,
+                d.Ticket_Durumlar_ad AS durum_ad,
+                CAST(ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) AS INT) AS kapatma,
+                LTRIM(RTRIM(ISNULL(k.kullanici_ad, '') + ' ' + ISNULL(k.kullanici_soyad, ''))) AS atanan_ad
+         FROM Ticket_Gorevler g
+         LEFT JOIN Ticket_Durumlar d ON d.Ticket_Durumlar_id = g.Ticket_Gorevler_durum_id
+         LEFT JOIN kullanicilar    k ON k.kullanici_id = g.Ticket_Gorevler_atanan_id
+         WHERE g.Ticket_Gorevler_id = ? AND g.Ticket_Gorevler_ticket_id = ? AND g.Durum = 1",
+        [$gorevId, $ticketId]
+    );
+    if (!$gorev) throw new Exception("Gorev bulunamadi: {$gorevId} (ticket {$ticketId})");
+
+    return $gorev;
+}
+
+/**
+ * gorev-guncelle: durum, baslik, aciklama, atanan degistirir; istenirse hatirlatmayi kaldirir.
+ * Kapatan durum seciliyse bekleyen hatirlatma cron tarafinda gonderilmez.
+ */
+function komutGorevGuncelle(Database $db, int $ticketId, array $ajan, array $secenek): array
+{
+    ajanTicketErisimDogrula($db, $ajan, $ticketId);
+    $gorev = gorevGetir($db, $ticketId, (int)($secenek['gorev'] ?? 0));
+
+    $update  = [];
+    $degisen = [];
+
+    $durum = tanimCoz($db, 'Ticket_Durumlar', 'Ticket_Durumlar', $secenek['durum'] ?? null, 'Durum');
+    if ($durum) {
+        $update['Ticket_Gorevler_durum_id'] = $durum['id'];
+        $degisen['durum'] = ['eski' => $gorev['durum_ad'], 'yeni' => $durum['ad']];
+    }
+
+    if (array_key_exists('baslik', $secenek)) {
+        $baslik = trim((string)$secenek['baslik']);
+        if ($baslik === '') throw new Exception('Gorev basligi bos olamaz.');
+        $update['Ticket_Gorevler_baslik'] = $baslik;
+        $degisen['baslik'] = ['eski' => $gorev['Ticket_Gorevler_baslik'], 'yeni' => $baslik];
+    }
+
+    if (array_key_exists('aciklama', $secenek)) {
+        $aciklama = trim((string)$secenek['aciklama']);
+        $update['Ticket_Gorevler_aciklama'] = $aciklama !== '' ? $aciklama : null;
+        $degisen['aciklama'] = ['eski' => $gorev['Ticket_Gorevler_aciklama'], 'yeni' => $update['Ticket_Gorevler_aciklama']];
+    }
+
+    $atananId = atananCoz($db, $secenek['atanan'] ?? null, $ajan);
+    if ($atananId !== null) {
+        $update['Ticket_Gorevler_atanan_id'] = $atananId ?: null;
+        $yeniAd = null;
+        if ($atananId > 0) {
+            $r = $db->fetchOne("SELECT kullanici_ad, kullanici_soyad FROM kullanicilar WHERE kullanici_id = ?", [$atananId]);
+            $yeniAd = trim(($r['kullanici_ad'] ?? '') . ' ' . ($r['kullanici_soyad'] ?? ''));
+        }
+        $degisen['atanan'] = ['eski' => $gorev['atanan_ad'] ?: null, 'yeni' => $yeniAd];
+    }
+
+    $hatirlatmaKaldir = !empty($secenek['hatirlatma-kaldir']);
+    if ($hatirlatmaKaldir) {
+        if (!$gorev['hatirlatma_tarihi']) throw new Exception('Gorevde kurulu hatirlatma yok.');
+        $degisen['hatirlatma'] = ['eski' => $gorev['hatirlatma_tarihi'], 'yeni' => null];
+    }
+
+    if (!$degisen) {
+        throw new Exception('Guncellenecek alan verilmedi. --durum, --baslik, --aciklama, --atanan veya --hatirlatma-kaldir kullanin.');
+    }
+
+    $bekleyenHatirlatma = $gorev['hatirlatma_tarihi'] && !$gorev['hatirlatma_gonderim_tarihi'] && !$hatirlatmaKaldir;
+    $plan = [
+        'gorev_id' => (int)$gorev['Ticket_Gorevler_id'],
+        'baslik'   => $gorev['Ticket_Gorevler_baslik'],
+        'degisen'  => $degisen,
+        'not'      => ($durum && $durum['satir']['Ticket_Durumlar_kapatma_durumu'] && $bekleyenHatirlatma)
+            ? 'Kapatan durum secildi: ' . $gorev['hatirlatma_tarihi'] . ' hatirlatmasi gonderilmeyecek.'
+            : null,
+    ];
+
+    if (onizlemeMi($secenek)) {
+        return [
+            'onizleme' => true,
+            'uyari'    => 'ONIZLEME: hicbir kayit yazilmadi. Kaydetmek icin --onizleme bayragini kaldirin.',
+            'plan'     => $plan,
+        ];
+    }
+
+    $kullaniciId = (int)$ajan['kullanici']['kullanici_id'];
+    if ($update) {
+        $update['GuncelleyenKullanici'] = $kullaniciId;
+        $update['GuncellemeTarihi']     = app_now();
+        $db->update('Ticket_Gorevler', $update, ['Ticket_Gorevler_id' => (int)$gorev['Ticket_Gorevler_id']]);
+    }
+    if ($hatirlatmaKaldir) {
+        GorevHatirlatma::kaydet($db, (int)$gorev['Ticket_Gorevler_id'], null, null, $kullaniciId);
+    }
+
+    return ['onizleme' => false, 'plan' => $plan];
+}
+
+/**
+ * gorev-sil: gorevi pasife alir (Durum = 0); alici kayitlari da pasiflenir, hatirlatma gonderilmez.
+ */
+function komutGorevSil(Database $db, int $ticketId, array $ajan, array $secenek): array
+{
+    ajanTicketErisimDogrula($db, $ajan, $ticketId);
+    $gorev = gorevGetir($db, $ticketId, (int)($secenek['gorev'] ?? 0));
+    $gorevId = (int)$gorev['Ticket_Gorevler_id'];
+
+    $plan = [
+        'gorev_id'   => $gorevId,
+        'baslik'     => $gorev['Ticket_Gorevler_baslik'],
+        'durum'      => $gorev['durum_ad'],
+        'atanan'     => $gorev['atanan_ad'] ?: null,
+        'hatirlatma' => $gorev['hatirlatma_tarihi'],
+        'islem'      => 'pasife alinir (Durum = 0), panelde ve listelerde gorunmez',
+    ];
+
+    if (onizlemeMi($secenek)) {
+        return [
+            'onizleme' => true,
+            'uyari'    => 'ONIZLEME: hicbir kayit yazilmadi. Silmek icin --onizleme bayragini kaldirin.',
+            'plan'     => $plan,
+        ];
+    }
+
+    $kullaniciId = (int)$ajan['kullanici']['kullanici_id'];
+    $now = app_now();
+    $db->update('Ticket_Gorevler', [
+        'Durum'                => 0,
+        'GuncelleyenKullanici' => $kullaniciId,
+        'GuncellemeTarihi'     => $now,
+    ], ['Ticket_Gorevler_id' => $gorevId]);
+    $db->execute(
+        "UPDATE Ticket_Gorev_Alicilari SET Durum = 0, GuncelleyenKullanici = ?, GuncellemeTarihi = ?
+         WHERE Ticket_Gorev_Alicilari_gorev_id = ? AND Durum = 1",
+        [$kullaniciId, $now, $gorevId]
+    );
+
+    return ['onizleme' => false, 'plan' => $plan];
+}
+
+/**
+ * gorev-listele: ticket'tan bagimsiz gorev listesi.
+ * --atanan (ben | bos | id | ad soyad), --durum (acik | kapali | hepsi, varsayilan acik),
+ * --geciken (hatirlatma tarihi gecmis acik gorevler), --baslangic / --bitis (hatirlatma tarihi araligi), --limit.
+ * Yetki baglami varsa (MCP) yalniz personelin gorebildigi ticketlarin gorevleri doner.
+ */
+function komutGorevListele(Database $db, array $secenek, array $ajan): array
+{
+    $where  = ['g.Durum = 1', 't.Durum = 1'];
+    $params = [];
+
+    $atananId = atananCoz($db, $secenek['atanan'] ?? null, $ajan);
+    if ($atananId === 0) {
+        $where[] = 'g.Ticket_Gorevler_atanan_id IS NULL';
+    } elseif ($atananId !== null) {
+        $where[]  = 'g.Ticket_Gorevler_atanan_id = ?';
+        $params[] = $atananId;
+    }
+
+    $durumFiltre = mb_strtolower(trim((string)($secenek['durum'] ?? 'acik')), 'UTF-8');
+    if (!in_array($durumFiltre, ['acik', 'kapali', 'hepsi'], true)) {
+        throw new Exception("Gecersiz durum filtresi: {$durumFiltre} (acik | kapali | hepsi)");
+    }
+    if ($durumFiltre === 'acik') {
+        $where[] = 'ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) = 0';
+    } elseif ($durumFiltre === 'kapali') {
+        $where[] = 'd.Ticket_Durumlar_kapatma_durumu = 1';
+    }
+
+    $now = app_now();
+    $geciken = isset($secenek['geciken'])
+        && !in_array(mb_strtolower(trim((string)$secenek['geciken']), 'UTF-8'), ['0', 'hayir', 'false'], true);
+    if ($geciken) {
+        $where[]  = 'g.Ticket_Gorevler_hatirlatma_tarihi < ? AND ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) = 0';
+        $params[] = $now;
+    }
+
+    $tarihCoz = static function (?string $deger, string $saat, string $etiket): ?string {
+        $deger = trim((string)$deger);
+        if ($deger === '') return null;
+        foreach (['Y-m-d', 'd.m.Y'] as $bicim) {
+            $t = DateTime::createFromFormat('!' . $bicim, $deger);
+            if ($t && $t->format($bicim) === $deger) return $t->format('Y-m-d') . ' ' . $saat;
+        }
+        throw new Exception("Gecersiz {$etiket}: {$deger} (2026-12-08 veya 08.12.2026)");
+    };
+    $baslangic = $tarihCoz($secenek['baslangic'] ?? null, '00:00:00', 'baslangic');
+    $bitis     = $tarihCoz($secenek['bitis'] ?? null, '23:59:59', 'bitis');
+    if ($baslangic !== null) {
+        $where[]  = 'g.Ticket_Gorevler_hatirlatma_tarihi >= ?';
+        $params[] = $baslangic;
+    }
+    if ($bitis !== null) {
+        $where[]  = 'g.Ticket_Gorevler_hatirlatma_tarihi <= ?';
+        $params[] = $bitis;
+    }
+
+    $yetkiFiltre = ($ajan['yetki'] ?? null) !== null
+        ? PageAuth::getTicketSqlWhere((int)$ajan['kullanici']['kullanici_id'], $ajan['yetki'], 't.Tickets_kaynak_id', 't.Tickets_atanan_kullanici_id', 't.Tickets_olusturan_kullanici_id')
+        : '';
+
+    $limit = max(1, min(200, (int)($secenek['limit'] ?? 50)));
+
+    $satirlar = $db->fetchAll(
+        "SELECT TOP {$limit}
+            g.Ticket_Gorevler_id AS gorev_id,
+            t.Tickets_id   AS ticket_id,
+            t.Tickets_no   AS ticket_no,
+            t.Tickets_konu AS ticket_konu,
+            g.Ticket_Gorevler_baslik AS baslik,
+            d.Ticket_Durumlar_id AS durum_id,
+            d.Ticket_Durumlar_ad AS durum,
+            CAST(ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) AS INT) AS kapali,
+            LTRIM(RTRIM(ISNULL(k.kullanici_ad, '') + ' ' + ISNULL(k.kullanici_soyad, ''))) AS atanan,
+            CONVERT(VARCHAR(16), g.Ticket_Gorevler_hatirlatma_tarihi, 120) AS hatirlatma_tarihi,
+            CASE WHEN g.Ticket_Gorevler_hatirlatma_tarihi < ? AND ISNULL(d.Ticket_Durumlar_kapatma_durumu, 0) = 0
+                 THEN 1 ELSE 0 END AS gecikti,
+            g.Ticket_Gorevler_erteleme_sayisi AS erteleme_sayisi,
+            CONVERT(VARCHAR(16), g.OlusturmaTarihi, 120) AS olusturma_tarihi
+         FROM Ticket_Gorevler g
+         INNER JOIN Tickets         t ON t.Tickets_id = g.Ticket_Gorevler_ticket_id
+         LEFT  JOIN Ticket_Durumlar d ON d.Ticket_Durumlar_id = g.Ticket_Gorevler_durum_id
+         LEFT  JOIN kullanicilar    k ON k.kullanici_id = g.Ticket_Gorevler_atanan_id
+         WHERE " . implode(' AND ', $where) . $yetkiFiltre . "
+         ORDER BY CASE WHEN g.Ticket_Gorevler_hatirlatma_tarihi IS NULL THEN 1 ELSE 0 END,
+                  g.Ticket_Gorevler_hatirlatma_tarihi, g.OlusturmaTarihi DESC",
+        array_merge([$now], $params)
+    ) ?: [];
+
+    foreach ($satirlar as &$s) {
+        $s['kapali']  = (bool)$s['kapali'];
+        $s['gecikti'] = (bool)$s['gecikti'];
+        $s['atanan']  = $s['atanan'] !== '' ? $s['atanan'] : null;
+    }
+    unset($s);
+
+    return [
+        'filtre' => [
+            'atanan'    => $secenek['atanan'] ?? null,
+            'durum'     => $durumFiltre,
+            'geciken'   => $geciken,
+            'baslangic' => $baslangic,
+            'bitis'     => $bitis,
+        ],
+        'adet'     => count($satirlar),
+        'limit'    => $limit,
+        'gorevler' => $satirlar,
+    ];
 }
 

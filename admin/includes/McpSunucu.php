@@ -434,6 +434,29 @@ class McpAraclar
                 'hatirlatma' => $hatirlatma, 'alici' => $alici, 'kanal' => $kanal,
                 'onizleme' => $onizleme,
             ], ['ticket', 'gorev', 'hatirlatma']),
+            'gorev_guncelle' => $nesne([
+                'ticket'   => $ticket,
+                'gorev'    => ['type' => 'integer', 'description' => 'ticket_detay > gorevler[].gorev_id'],
+                'durum'    => ['type' => 'string', 'description' => 'Durum ID veya adi (ticket_secenekler); kapatan durumda bekleyen hatirlatma gonderilmez'],
+                'baslik'   => ['type' => 'string'],
+                'aciklama' => ['type' => 'string'],
+                'atanan'   => $atanan,
+                'hatirlatma_kaldir' => ['type' => 'boolean', 'description' => 'true: kurulu hatirlatma ve alicilari kaldirilir'],
+                'onizleme' => $onizleme,
+            ], ['ticket', 'gorev']),
+            'gorev_sil' => $nesne([
+                'ticket'   => $ticket,
+                'gorev'    => ['type' => 'integer', 'description' => 'ticket_detay > gorevler[].gorev_id'],
+                'onizleme' => $onizleme,
+            ], ['ticket', 'gorev']),
+            'gorev_listele' => $nesne([
+                'atanan'    => ['type' => 'string', 'description' => '"ben", "bos" (atanmamis), kullanici_id veya ad soyad. Verilmezse herkes'],
+                'durum'     => ['type' => 'string', 'enum' => ['acik', 'kapali', 'hepsi'], 'description' => 'Varsayilan acik'],
+                'geciken'   => ['type' => 'boolean', 'description' => 'true: hatirlatma tarihi gecmis acik gorevler'],
+                'baslangic' => ['type' => 'string', 'description' => 'Hatirlatma tarihi alt siniri: "2026-12-08" veya "08.12.2026"'],
+                'bitis'     => ['type' => 'string', 'description' => 'Hatirlatma tarihi ust siniri'],
+                'limit'     => ['type' => 'integer', 'minimum' => 1, 'maximum' => 200],
+            ]),
         ];
     }
 
@@ -630,6 +653,23 @@ class McpAraclar
             case 'gorev_ertele':
                 return self::onizlemeUyarisi(komutGorevErtele($db, $ticketId, $ajan,
                     self::secenek($arg, ['gorev', 'hatirlatma', 'alici', 'kanal', 'onizleme'])));
+
+            case 'gorev_guncelle':
+                $s = self::secenek($arg, ['gorev', 'durum', 'baslik', 'atanan', 'onizleme']);
+                if (array_key_exists('aciklama', $arg)) {
+                    $s['aciklama'] = (string)$arg['aciklama'];   // bos metin aciklamayi temizler
+                }
+                if (!empty($arg['hatirlatma_kaldir'])) {
+                    $s['hatirlatma-kaldir'] = '1';
+                }
+                return self::onizlemeUyarisi(komutGorevGuncelle($db, $ticketId, $ajan, $s));
+
+            case 'gorev_sil':
+                return self::onizlemeUyarisi(komutGorevSil($db, $ticketId, $ajan,
+                    self::secenek($arg, ['gorev', 'onizleme'])));
+
+            case 'gorev_listele':
+                return komutGorevListele($db, self::secenek($arg, ['atanan', 'durum', 'geciken', 'baslangic', 'bitis', 'limit']), $ajan);
         }
 
         throw new Exception("Arac uygulanmamis: {$ad}");

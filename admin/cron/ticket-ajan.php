@@ -17,10 +17,16 @@
  *   php admin/cron/ticket-ajan.php ac --konu="[Takip] ..." --mesaj-dosya=temp/takip.txt --proje=PORTAL --durum=Beklemede --onizleme
  *   php admin/cron/ticket-ajan.php gorev-ekle 246 --baslik="Banka donusunu kontrol et" --aciklama-dosya=temp/gorev.txt --hatirlatma="Yarın 09:00" --atanan=ben --alici=ben --kanal=WHATSAPP --onizleme
  *   php admin/cron/ticket-ajan.php gorev-ertele 246 --gorev=15 --hatirlatma="1 saat sonra" --onizleme
+ *   php admin/cron/ticket-ajan.php gorev-guncelle 246 --gorev=15 --durum=Cozuldu --onizleme
+ *   php admin/cron/ticket-ajan.php gorev-sil 246 --gorev=15 --onizleme
+ *   php admin/cron/ticket-ajan.php gorev-listele --atanan=ben --geciken
  *
  * gorev-ekle:   ticket'a gorev ekler; --hatirlatma verilirse hatirlatma kurar. --alici verilmezse alici atanan,
  *               atanan yoksa ben. PUSH (panel + push) her aliciya eklenir; --kanal ile WHATSAPP / MAIL eklenir.
  * gorev-ertele: hatirlatmayi yeni tarihe tasir (sayac artar, gonderim sifirlanir); hatirlatma yoksa kurar.
+ * gorev-guncelle: durum / baslik / aciklama / atanan degistirir, --hatirlatma-kaldir ile hatirlatmayi kaldirir.
+ * gorev-sil:    gorevi pasife alir (Durum = 0).
+ * gorev-listele: ticket'tan bagimsiz gorev listesi (--durum=acik varsayilan).
  *
  * ara: konu ve mesajlarda (ic notlar dahil) arar; her kelime konu veya bir mesajda gecmelidir.
  *      Acik ve kapali tum ticket'lar doner. --proje kaynak kodu veya host olabilir.
@@ -94,6 +100,9 @@ try {
         echo "  php admin/cron/ticket-ajan.php ac --konu=\"...\" --mesaj-dosya=... [--icnot-dosya=...] [--proje=KOD|host] [--kategori=] [--oncelik=] [--durum=] [--atanan=] [--zorla]\n";
         echo "  php admin/cron/ticket-ajan.php gorev-ekle <id|url> --baslik=\"...\" [--aciklama=|--aciklama-dosya=] [--atanan=] [--hatirlatma=] [--alici=ben,12] [--kanal=WHATSAPP,MAIL]\n";
         echo "  php admin/cron/ticket-ajan.php gorev-ertele <id|url> --gorev=ID --hatirlatma=\"1 saat sonra\" [--alici=] [--kanal=]\n";
+        echo "  php admin/cron/ticket-ajan.php gorev-guncelle <id|url> --gorev=ID [--durum=] [--baslik=] [--aciklama=] [--atanan=] [--hatirlatma-kaldir]\n";
+        echo "  php admin/cron/ticket-ajan.php gorev-sil <id|url> --gorev=ID\n";
+        echo "  php admin/cron/ticket-ajan.php gorev-listele [--atanan=ben|bos|ID] [--durum=acik|kapali|hepsi] [--geciken] [--baslangic=] [--bitis=] [--limit=50]\n";
         echo "\n  --hatirlatma: \"2026-11-14 09:00\", \"14.11.2026 09:00\" veya hizli secim adi/ID'si (detay > secenekler.hatirlatma_secenekleri)\n";
         echo "  --kanal: PUSH her aliciya otomatik eklenir; WHATSAPP/MAIL icin kisinin telefon/e-postasi olmali\n";
         echo "\n  --durum/--oncelik/--kategori: ID veya tanim adi (ornek: --durum=Cozuldu)\n";
@@ -121,6 +130,13 @@ try {
         $mesajText = metinOku($args['secenek']['mesaj-dosya'] ?? null, $projeKoku);
         $icNotText = metinOku($args['secenek']['icnot-dosya'] ?? null, $projeKoku);
         $sonuc = komutAc($db, $ajan, (string)($args['secenek']['konu'] ?? ''), $mesajText, $icNotText, $args['secenek']);
+        echo json_encode(['success' => true, 'data' => $sonuc], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), PHP_EOL;
+        exit(0);
+    }
+
+    if ($komut === 'gorev-listele') {
+        $ajan = ajanGetir($db, strtoupper($args['secenek']['kaynak'] ?? AJAN_VARSAYILAN_KAYNAK), AJAN_SAHIP_KAYNAK);
+        $sonuc = komutGorevListele($db, $args['secenek'], $ajan);
         echo json_encode(['success' => true, 'data' => $sonuc], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), PHP_EOL;
         exit(0);
     }
@@ -159,13 +175,16 @@ try {
         exit(0);
     }
 
-    if ($komut === 'gorev-ekle' || $komut === 'gorev-ertele') {
+    if (in_array($komut, ['gorev-ekle', 'gorev-ertele', 'gorev-guncelle', 'gorev-sil'], true)) {
         $kaynakKod = strtoupper($args['secenek']['kaynak'] ?? AJAN_VARSAYILAN_KAYNAK);
         $ajan = ajanGetir($db, $kaynakKod, AJAN_SAHIP_KAYNAK);
 
-        $sonuc = $komut === 'gorev-ekle'
-            ? komutGorevEkle($db, $ticketId, $ajan, $args['secenek'], $projeKoku)
-            : komutGorevErtele($db, $ticketId, $ajan, $args['secenek']);
+        $sonuc = match ($komut) {
+            'gorev-ekle'     => komutGorevEkle($db, $ticketId, $ajan, $args['secenek'], $projeKoku),
+            'gorev-ertele'   => komutGorevErtele($db, $ticketId, $ajan, $args['secenek']),
+            'gorev-guncelle' => komutGorevGuncelle($db, $ticketId, $ajan, $args['secenek']),
+            'gorev-sil'      => komutGorevSil($db, $ticketId, $ajan, $args['secenek']),
+        };
         echo json_encode(['success' => true, 'data' => $sonuc], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT), PHP_EOL;
         exit(0);
     }
