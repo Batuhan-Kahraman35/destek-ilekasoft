@@ -27,6 +27,7 @@ $VhostKok        = (Resolve-Path (Join-Path $CronDizin '..\..\..\..')).Path -rep
 $Php             = 'C:\Program Files (x86)\Plesk\Additional\PleskPHP83\php.exe'
 $LogDosya        = Join-Path $CronDizin 'logs\ai-calistirici.log'
 $TalimatDosya    = Join-Path $CronDizin 'ai-talimat.md'
+$TakipTalimat    = Join-Path $CronDizin 'ai-takip-talimat.md'
 $SistemKullanici = 16
 $Utf8            = New-Object System.Text.UTF8Encoding($false)
 
@@ -307,12 +308,72 @@ function VirgulListe([string]$Deger) {
 
 # $YedekDizin verilirse (yazma modu) proje dizininde Edit/Write izni acilir; yasak yollar deny kurali olur,
 # PreToolUse kancasi (ai-yedekle.ps1) her dosyanin ilk halini yedekler ve proje disina yazmayi engeller.
-function ClaudeCalistir([int]$OturumId, [string]$ClaudeOturum, [string]$Istem, [string]$Dizin, [string]$YedekDizin = $null) {
-    $sorguDizini = Ayar 'sorgu_dizini' 'C:/ProgramData/TicketAI/sorgu'
+function ClaudeCalistir([int]$OturumId, [string]$ClaudeOturum, [string]$Istem, [string]$Dizin, [string]$YedekDizin = $null, [bool]$Takip = $false) {
     $zamanAsimi  = [int](Ayar 'zaman_asimi_sn' '900')
+    if ($Takip) {
+        $arg = TakipArgumanlari
+    } else {
+        $arg = OturumArgumanlari $OturumId $ClaudeOturum $Dizin $YedekDizin
+    }
+    $ortam = $(if ($YedekDizin) { @{ AI_YEDEK_DIZIN = $YedekDizin; AI_PROJE_DIZIN = $Dizin.TrimEnd('/'); AI_SORGU_DIZIN = (Ayar 'sorgu_dizini' 'C:/ProgramData/TicketAI/sorgu') } } else { @{} })
+
+    $sonuc = @{ basarili = $false; hata = 'Claude sonuc donmeden kapandi.'; son_metin = $null }
+
+    $p = SurecBaslat (ClaudeYolu) $arg $Dizin $true $ortam
+    $bayt = $Utf8.GetBytes($Istem)
+    $p.StandardInput.BaseStream.Write($bayt, 0, $bayt.Length)
+    $p.StandardInput.Close()
+
+    $bas = Get-Date
+    $okuma = $null
+    while ($true) {
+        if ($null -eq $okuma) { $okuma = $p.StandardOutput.ReadLineAsync() }
+        if ($okuma.Wait(1000)) {
+            $satir = $okuma.Result
+            $okuma = $null
+            if ($null -eq $satir) { break }
+            if ($satir.Trim() -ne '') { OlayIsle $OturumId $satir $sonuc }
+            continue
+        }
+        if (((Get-Date) - $bas).TotalSeconds -gt $zamanAsimi) {
+            try { $p.Kill() } catch {}
+            $sonuc.basarili = $false
+            $sonuc.hata = "Zaman asimi ($zamanAsimi sn)."
+            break
+        }
+    }
+    [void]$p.WaitForExit(10000)
+    return $sonuc
+}
+
+# Takip kontrolu: yalniz Gmail okuma araclari. Yerlesik araclardan yalniz ToolSearch acik (claude.ai baglayici
+# araclari ertelenmis yuklenir); Bash, Read, Edit... kapali. CLAUDE.md'ler yuklenmez, yalniz ai-takip-talimat.md
+# verilir. Gmail yazma araclari ayrica deny kurali olur.
+function TakipArgumanlari {
+    $arg = @('-p', '--output-format', 'stream-json', '--verbose',
+             '--setting-sources', '',
+             '--tools', 'ToolSearch',
+             '--permission-prompts', 'none',
+             '--append-system-prompt-file', $TakipTalimat,
+             '--system-prompt-snapshot', 'off',
+             '--max-turns', (Ayar 'takip_azami_tur' '15'))
+    $model = Ayar 'model'
+    if ($model) { $arg += '--model', $model }
+    $arg += '--disallowedTools'
+    $arg += VirgulListe (Ayar 'takip_yasak_araclar' ('mcp__claude_ai_Gmail__send_message,mcp__claude_ai_Gmail__reply,mcp__claude_ai_Gmail__forward,' +
+        'mcp__claude_ai_Gmail__create_draft,mcp__claude_ai_Gmail__update_draft,mcp__claude_ai_Gmail__delete_draft,' +
+        'mcp__claude_ai_Gmail__trash_message,mcp__claude_ai_Gmail__trash_thread,mcp__claude_ai_Gmail__label_message,' +
+        'mcp__claude_ai_Gmail__label_thread,mcp__claude_ai_Gmail__update_message_labels,mcp__claude_ai_Gmail__mark_message_spam,' +
+        'mcp__claude_ai_Gmail__mark_thread_spam,mcp__claude_ai_Gmail__download_gmail_attachment'))
+    $arg += '--allowedTools'
+    $arg += VirgulListe (Ayar 'takip_araclari' 'mcp__claude_ai_Gmail__search_threads,mcp__claude_ai_Gmail__get_thread')
+    return $arg
+}
+
+function OturumArgumanlari([int]$OturumId, [string]$ClaudeOturum, [string]$Dizin, [string]$YedekDizin) {
+    $sorguDizini = Ayar 'sorgu_dizini' 'C:/ProgramData/TicketAI/sorgu'
     $araclar     = VirgulListe (Ayar 'izinli_araclar' 'Read,Grep,Glob')
     $yasaklar    = @()
-    $ortam       = @{}
 
     # Talimat: global CLAUDE.md -> proje CLAUDE.md -> ai-talimat.md (panel kurallari en sonda, ustun).
     # --setting-sources bos oldugu icin CLAUDE.md'ler kendiliginden yuklenmez; birlestirilip verilir.
@@ -348,40 +409,12 @@ function ClaudeCalistir([int]$OturumId, [string]$ClaudeOturum, [string]$Istem, [
         $kanca = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ((Join-Path $CronDizin 'ai-yedekle.ps1') -replace '\\', '/') + '"'
         $ayar = @{ hooks = @{ PreToolUse = @(@{ matcher = 'Edit|Write|MultiEdit|NotebookEdit'; hooks = @(@{ type = 'command'; command = $kanca }) }) } }
         $arg += '--settings', ($ayar | ConvertTo-Json -Depth 8 -Compress)
-        $ortam = @{ AI_YEDEK_DIZIN = $YedekDizin; AI_PROJE_DIZIN = $proje; AI_SORGU_DIZIN = $sorguDizini }
     }
     # Degisken sayida deger alirlar; en sona konur (istem stdin'den gider)
     if ($yasaklar.Count -gt 0) { $arg += '--disallowedTools'; $arg += $yasaklar }
     $arg += '--allowedTools'
     $arg += $araclar
-
-    $sonuc = @{ basarili = $false; hata = 'Claude sonuc donmeden kapandi.'; son_metin = $null }
-
-    $p = SurecBaslat (ClaudeYolu) $arg $Dizin $true $ortam
-    $bayt = $Utf8.GetBytes($Istem)
-    $p.StandardInput.BaseStream.Write($bayt, 0, $bayt.Length)
-    $p.StandardInput.Close()
-
-    $bas = Get-Date
-    $okuma = $null
-    while ($true) {
-        if ($null -eq $okuma) { $okuma = $p.StandardOutput.ReadLineAsync() }
-        if ($okuma.Wait(1000)) {
-            $satir = $okuma.Result
-            $okuma = $null
-            if ($null -eq $satir) { break }
-            if ($satir.Trim() -ne '') { OlayIsle $OturumId $satir $sonuc }
-            continue
-        }
-        if (((Get-Date) - $bas).TotalSeconds -gt $zamanAsimi) {
-            try { $p.Kill() } catch {}
-            $sonuc.basarili = $false
-            $sonuc.hata = "Zaman asimi ($zamanAsimi sn)."
-            break
-        }
-    }
-    [void]$p.WaitForExit(10000)
-    return $sonuc
+    return $arg
 }
 
 # ===================================================================
@@ -490,6 +523,103 @@ function MesajYanitla($Satir) {
     IsBitir $oturumId $sonuc $false
 }
 
+# Otomatik mail takibi (ai_takip_kuyrukla gorevi): icerik = {"ticketlar":[id,...]}.
+# AI yalniz Gmail'i okur ve JSON doner; ic notu ve son_kontrol'u bu betik yazar.
+function TakipYap($Satir) {
+    $oturumId = [int]$Satir['Ticket_AI_Oturumlari_id']
+    $mesajId  = [int]$Satir['Ticket_AI_Mesajlar_id']
+    $bas      = Get-Date    # son_kontrol bu an olur: kontrol sirasinda gelen mail bir sonrakinde yakalanir
+    Log "Takip kontrolu: oturum=$oturumId"
+    DbCalistir "UPDATE dbo.Ticket_AI_Mesajlar SET Ticket_AI_Mesajlar_durum_id = @d, GuncellemeTarihi = GETDATE() WHERE Ticket_AI_Mesajlar_id = @id" @{ d = (DurumId 'calisiyor'); id = $mesajId }
+    OturumGuncelle $oturumId @{ Ticket_AI_Oturumlari_durum_id = (DurumId 'calisiyor'); Ticket_AI_Oturumlari_proje_dizin = ($ProjeKok -replace '\\', '/') }
+
+    $gecerli = @{}
+    $bloklar = @()
+    foreach ($id in @(([string]$Satir['Ticket_AI_Mesajlar_icerik'] | ConvertFrom-Json).ticketlar)) {
+        $t = DbTek "SELECT Tickets_konu AS konu, Tickets_takip_sorgu AS sorgu,
+                COALESCE(Tickets_takip_son_kontrol, Tickets_son_yanit_tarihi, OlusturmaTarihi) AS esik
+            FROM dbo.Tickets WHERE Tickets_id = @id AND Durum = 1 AND Tickets_takip_sorgu IS NOT NULL" @{ id = [int]$id }
+        if (-not $t) { continue }
+        $esik  = [datetime]$t['esik']
+        $epoch = ([DateTimeOffset]$esik).ToUnixTimeSeconds()
+        $gecerli[[int]$id] = $true
+
+        $sonlar = @()
+        $cmd = DbKomut "SELECT TOP 5 CONVERT(VARCHAR(16), m.OlusturmaTarihi, 120) AS tarih, m.Ticket_Mesajlar_ic_not AS ic_not,
+                LEFT(m.Ticket_Mesajlar_mesaj, 1500) AS mesaj
+            FROM dbo.Ticket_Mesajlar m WHERE m.Ticket_Mesajlar_ticket_id = @id AND m.Durum = 1
+            ORDER BY m.Ticket_Mesajlar_id DESC" @{ id = [int]$id }
+        $dt = New-Object System.Data.DataTable
+        [void](New-Object System.Data.SqlClient.SqlDataAdapter $cmd).Fill($dt)
+        foreach ($m in $dt.Rows) {
+            $tur = $(if ([int]$m['ic_not'] -eq 1) { 'Ic not' } else { 'Mesaj' })
+            $sonlar += "- [$($m['tarih'])] ${tur}: $(([string]$m['mesaj']).Trim())"
+        }
+        [array]::Reverse($sonlar)
+
+        $bloklar += "### Ticket #$id - $($t['konu'])`nGmail sorgusu: ($($t['sorgu'])) after:$epoch`n" +
+                    "Son kontrol: $($esik.ToString('yyyy-MM-dd HH:mm'))`nSon kayitlar (eskiden yeniye):`n" + ($sonlar -join "`n")
+    }
+
+    if ($gecerli.Count -eq 0) {
+        MesajEkle $oturumId 'sistem' 'Kontrol edilecek takip kalmadi (sorgu kaldirilmis veya ticket pasif).'
+        DbCalistir "UPDATE dbo.Ticket_AI_Mesajlar SET Ticket_AI_Mesajlar_durum_id = @d, GuncellemeTarihi = GETDATE() WHERE Ticket_AI_Mesajlar_id = @id" @{ d = (DurumId 'tamamlandi'); id = $mesajId }
+        IsBitir $oturumId @{ basarili = $true } $false
+        return
+    }
+
+    $istem = "[Takip kontrolu] Su an: $($bas.ToString('yyyy-MM-dd HH:mm')) (Europe/Istanbul)`n`n" + ($bloklar -join "`n`n")
+    $sonuc = ClaudeCalistir $oturumId $null $istem ($ProjeKok -replace '\\', '/') $null $true
+
+    if ($sonuc.basarili) {
+        try {
+            $metin = [string]$sonuc.son_metin
+            $ilk = $metin.IndexOf('{'); $son = $metin.LastIndexOf('}')
+            if ($ilk -lt 0 -or $son -le $ilk) { throw 'Yanitta JSON yok.' }
+            $veri = $metin.Substring($ilk, $son - $ilk + 1) | ConvertFrom-Json
+            if ($veri.hata) { throw [string]$veri.hata }
+            # Arama yapilmadan donen "gelisme yok" kabul edilmez (baglayici yuklenmemis olabilir)
+            $arama = DbTek "SELECT COUNT(*) AS adet FROM dbo.Ticket_AI_Mesajlar
+                WHERE Ticket_AI_Mesajlar_oturum_id = @o AND Ticket_AI_Mesajlar_rol = 'arac'
+                  AND Ticket_AI_Mesajlar_arac_adi LIKE '%search_threads'" @{ o = $oturumId }
+            if ([int]$arama['adet'] -eq 0) { throw 'Gmail aramasi yapilmadi.' }
+
+            $tempDizin = Join-Path $ProjeKok 'temp'
+            [void](New-Item -ItemType Directory -Force $tempDizin)
+            $ozet = @()
+            foreach ($r in @($veri.sonuclar | Where-Object { $_ })) {
+                $tid = [int]$r.ticket_id
+                if (-not $gecerli.ContainsKey($tid)) { $ozet += "#${tid}: listede yok, atlandi"; continue }
+
+                $icnot = ([string]$r.icnot).Trim()
+                if ($r.gelisme -eq $true -and $icnot -ne '') {
+                    $dosya = Join-Path $tempDizin "takip-$oturumId-$tid.txt"
+                    [IO.File]::WriteAllText($dosya, $icnot, $Utf8)
+                    $cikti = SurecCikti $Php @((Join-Path $CronDizin 'ticket-ajan.php'), 'yanit', "$tid", "--icnot-dosya=$dosya", '--bildir=atanan')
+                    Remove-Item -LiteralPath $dosya -Force -ErrorAction SilentlyContinue
+                    try { $yanit = $cikti | ConvertFrom-Json } catch { $yanit = $null }
+                    if (-not $yanit -or -not $yanit.success) {
+                        $ozet += "#${tid}: gelisme var, ic not YAZILAMADI"
+                        continue    # son_kontrol ilerlemez, sonraki turda tekrar denenir
+                    }
+                    $ozet += "#${tid}: gelisme var, ic not #$($yanit.data.ic_not_id) yazildi, bildirim: $($yanit.data.ic_not_bildirimi)"
+                } else {
+                    $ozet += "#${tid}: gelisme yok"
+                }
+                DbCalistir "UPDATE dbo.Tickets SET Tickets_takip_son_kontrol = @s WHERE Tickets_id = @id" @{ s = $bas; id = $tid }
+            }
+            MesajEkle $oturumId 'sistem' ("Takip sonucu:`n" + ($ozet -join "`n"))
+            Log "Takip: oturum=$oturumId $($ozet -join ' | ')"
+        } catch {
+            $sonuc = @{ basarili = $false; hata = 'Takip sonucu islenemedi: ' + $_.Exception.Message }
+        }
+    }
+
+    $kod = $(if ($sonuc.basarili) { 'tamamlandi' } else { 'hata' })
+    DbCalistir "UPDATE dbo.Ticket_AI_Mesajlar SET Ticket_AI_Mesajlar_durum_id = @d, GuncellemeTarihi = GETDATE() WHERE Ticket_AI_Mesajlar_id = @id" @{ d = (DurumId $kod); id = $mesajId }
+    IsBitir $oturumId $sonuc $false
+}
+
 # ===================================================================
 #  DEGISIKLIK KAYDI / GERI ALMA
 # ===================================================================
@@ -577,6 +707,7 @@ function SiradakiIs {
     $mesaj = DbTek "SELECT TOP 1 m.Ticket_AI_Mesajlar_id, m.Ticket_AI_Mesajlar_icerik, m.Ticket_AI_Mesajlar_rol,
                o.Ticket_AI_Oturumlari_id, o.Ticket_AI_Oturumlari_claude_oturum, o.Ticket_AI_Oturumlari_proje_dizin,
                o.Ticket_AI_Oturumlari_ticket_id, o.Ticket_AI_Oturumlari_son_mesaj_id, o.OlusturmaTarihi AS oturum_tarih,
+               o.Ticket_AI_Oturumlari_takip,
                kay.Ticket_Kaynak_ad AS kaynak_ad, kay.Ticket_Kaynak_api_url AS kaynak_url
         FROM dbo.Ticket_AI_Mesajlar m
         INNER JOIN dbo.Ticket_AI_Oturumlari o ON o.Ticket_AI_Oturumlari_id = m.Ticket_AI_Mesajlar_oturum_id
@@ -585,7 +716,9 @@ function SiradakiIs {
           AND m.Durum = 1 AND o.Durum = 1
         ORDER BY m.Ticket_AI_Mesajlar_id" @{ k = $kuyrukta }
     if ($mesaj) {
-        if ($mesaj['Ticket_AI_Mesajlar_rol'] -eq 'geri_al') { GeriAl $mesaj } else { MesajYanitla $mesaj }
+        if ($mesaj['Ticket_AI_Mesajlar_rol'] -eq 'geri_al') { GeriAl $mesaj }
+        elseif ([bool]$mesaj['Ticket_AI_Oturumlari_takip']) { TakipYap $mesaj }
+        else { MesajYanitla $mesaj }
         return $true
     }
 
@@ -598,7 +731,7 @@ function SiradakiIs {
 
     $limit = [int](Ayar 'gunluk_limit' '20')
     $bugun = DbTek "SELECT COUNT(*) AS adet FROM dbo.Ticket_AI_Oturumlari
-        WHERE Ticket_AI_Oturumlari_claude_oturum IS NOT NULL
+        WHERE Ticket_AI_Oturumlari_claude_oturum IS NOT NULL AND Ticket_AI_Oturumlari_takip = 0
           AND OlusturmaTarihi >= CAST(CAST(GETDATE() AS DATE) AS DATETIME)"
     if ([int]$bugun['adet'] -ge $limit) { return $false }   # kuyrukta kalir
 

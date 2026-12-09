@@ -451,6 +451,31 @@ function alanGuncellemeHazirla(Database $db, int $ticketId, array $ajan, array $
         $atama = ['yeni' => $atananId, 'eski' => $eskiAtananId];
     }
 
+    // Otomatik takip kontrolu (AI mail takibi): --takip-sorgu, --takip-aralik (dk), --takip-kapat
+    if (!empty($secenek['takip-kapat'])) {
+        $update['Tickets_takip_sorgu']       = null;
+        $update['Tickets_takip_aralik_dk']   = null;
+        $update['Tickets_takip_son_kontrol'] = null;
+        $degisen['takip'] = 'kapatildi';
+    } elseif (isset($secenek['takip-sorgu']) || isset($secenek['takip-aralik'])) {
+        $mevcut = $db->fetchOne(
+            "SELECT Tickets_takip_sorgu, Tickets_takip_aralik_dk FROM Tickets WHERE Tickets_id = ?",
+            [$ticketId]
+        ) ?: [];
+        $sorgu  = trim((string)($secenek['takip-sorgu'] ?? ($mevcut['Tickets_takip_sorgu'] ?? '')));
+        $aralik = isset($secenek['takip-aralik']) ? (int)$secenek['takip-aralik'] : (int)($mevcut['Tickets_takip_aralik_dk'] ?? 0);
+
+        if ($sorgu === '' || mb_strlen($sorgu, 'UTF-8') > 500) {
+            throw new Exception('--takip-sorgu bos olamaz, en fazla 500 karakter (Gmail arama ifadesi, ornek: from:banka.com.tr).');
+        }
+        if ($aralik < 15) {
+            throw new Exception('--takip-aralik en az 15 dakika olmali (zamanlayici 15 dakikada bir calisir).');
+        }
+        $update['Tickets_takip_sorgu']     = $sorgu;
+        $update['Tickets_takip_aralik_dk'] = $aralik;
+        $degisen['takip'] = "{$sorgu} / {$aralik} dk";
+    }
+
     return ['update' => $update, 'degisen' => $degisen, 'atama' => $atama];
 }
 
@@ -505,7 +530,7 @@ function komutGuncelle(Database $db, int $ticketId, array $ajan, array $secenek)
     $hazirlik = alanGuncellemeHazirla($db, $ticketId, $ajan, $secenek, $now);
 
     if (!$hazirlik['update']) {
-        throw new Exception('Guncellenecek alan verilmedi. --durum, --oncelik, --kategori veya --atanan kullanin.');
+        throw new Exception('Guncellenecek alan verilmedi. --durum, --oncelik, --kategori, --atanan veya --takip-* kullanin.');
     }
 
     $update = $hazirlik['update'];
@@ -798,6 +823,13 @@ function komutYanit(Database $db, int $ticketId, array $ajan, string $mesajText,
     }
     ajanTicketErisimDogrula($db, $ajan, $ticketId);
 
+    // --bildir=atanan: iç not için yalnız atanan personele bildirim (takip kontrolü)
+    $bildir = strtolower(trim((string)($secenek['bildir'] ?? '')));
+    if ($bildir !== '' && $bildir !== 'atanan') {
+        throw new Exception("Gecersiz --bildir degeri: {$bildir} (yalniz: atanan)");
+    }
+    $icNotBildir = $bildir === 'atanan' && $icNotText !== '';
+
     $kullaniciId = (int)$ajan['kullanici']['kullanici_id'];
     $now = app_now();
     $sonuc = ['onizleme' => false, 'mesaj_id' => null, 'ic_not_id' => null];
@@ -847,6 +879,7 @@ function komutYanit(Database $db, int $ticketId, array $ajan, string $mesajText,
             'bildirim'       => $mesajText !== ''
                 ? 'gonderilecek (yeni mesaj: mail/WhatsApp)'
                 : 'gonderilmeyecek (yalnizca ic not)',
+            'ic_not_bildirimi' => $icNotBildir ? 'atanan kisiye gonderilecek (yeni_mesaj, atanan yoksa veya yazan kendisiyse gitmez)' : 'gonderilmeyecek',
             'atama_bildirimi' => atamaBildirimiPlani($hazirlik['atama'], kendiKullaniciIdleri($ajan)),
         ];
     }
@@ -916,6 +949,12 @@ function komutYanit(Database $db, int $ticketId, array $ajan, string $mesajText,
         $sonuc['bildirim'] = 'tetiklendi';
     } else {
         $sonuc['bildirim'] = 'gonderilmedi (yalnizca ic not)';
+    }
+
+    if ($icNotBildir) {
+        $sonuc['ic_not_bildirimi'] = (new TicketService($db))->icNotBildirimiTetikle($ticketId, $kullaniciId, $icNotText)
+            ? 'tetiklendi (atanan)'
+            : 'gonderilmedi (atanan yok veya yazanin kendisi)';
     }
 
     $sonuc['tarih'] = $now;
@@ -1158,9 +1197,10 @@ function komutAc(Database $db, array $ajan, string $konu, string $mesajText, str
 
     $sonuc = ['onizleme' => false, 'ticket_id' => $ticketId, 'ticket_no' => $olustur['ticket_no'], 'plan' => $plan];
 
-    // Ilk iç not ve durum: yanit komutuyla ayni akis (iç notta bildirim gitmez)
-    if ($icNotText !== '' || $durum) {
-        $ek = ['atanan' => (string)($atananId ?: 'bos')];
+    // Ilk iç not, durum ve takip: yanit komutuyla ayni akis (iç notta bildirim gitmez)
+    $takip = array_intersect_key($secenek, array_flip(['takip-sorgu', 'takip-aralik', 'takip-kapat']));
+    if ($icNotText !== '' || $durum || $takip) {
+        $ek = ['atanan' => (string)($atananId ?: 'bos')] + $takip;
         if ($durum) {
             $ek['durum'] = (string)$durum['id'];
         }

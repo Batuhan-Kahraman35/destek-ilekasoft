@@ -929,6 +929,20 @@ class TicketService
     }
 
     /**
+     * İç not için yalnız atanan personele "yeni_mesaj" bildirimi (müşteri, CC ve diğer personele gitmez).
+     * Otomatik takip kontrolünün yazdığı iç notlarda kullanılır. Atanan yoksa veya yazanın kendisiyse gitmez.
+     */
+    public function icNotBildirimiTetikle(int $ticketId, ?int $yazanKullaniciId, string $mesajMetni): bool
+    {
+        $t = $this->db->fetchOne("SELECT Tickets_atanan_kullanici_id FROM Tickets WHERE Tickets_id = ?", [$ticketId]);
+        $atananId = (int)($t['Tickets_atanan_kullanici_id'] ?? 0);
+        if ($atananId <= 0 || $atananId === (int)$yazanKullaniciId) return false;
+
+        $this->bildirimGonder($ticketId, 'yeni_mesaj', $yazanKullaniciId, null, null, 'ic_not', $mesajMetni, $atananId);
+        return true;
+    }
+
+    /**
      * Ticket bir personele atandığında "ticket_atandi" bildirimini tetikler.
      * Kendine atama veya aynı kişiye tekrar atama durumunda bildirim gitmez.
      */
@@ -1108,6 +1122,11 @@ class TicketService
         $tetikleyen  = (int)$tetikleyenKullaniciId;
         $alicilar    = [];
         $tetikleyeniCikar = true;
+
+        // İç not bildirimi (icNotBildirimiTetikle): yalnız hedef atanan kişiye
+        if ($mesajKaynak === 'ic_not') {
+            return $aliciTipi === 'atanan' ? $this->bildirimKullaniciGetir([$hedefId]) : [];
+        }
 
         switch ($aliciTipi) {
             // Departman 1'deki tüm personeller

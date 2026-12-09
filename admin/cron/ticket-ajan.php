@@ -44,6 +44,10 @@
  *   --kategori=ID     Ticket kategorisini günceller (yalnizca guncelle komutunda)
  *   --atanan=X        Personel atar. X: kullanici_id | "ben" (BATUHAN kaynagi kullanicisi) | "ajan" (yaniti yazan hesap) | "bos" (atamayi kaldirir)
  *   --onizleme        Taslak modu: hicbir kayit yazilmaz, bildirim gonderilmez, plan raporlanir
+ *   --bildir=atanan   (yanit) Iç not icin yalniz atanan personele bildirim (PUSH + MAIL sablona gore)
+ *   --takip-sorgu=    (ac/guncelle/yanit) Otomatik mail takibi: Gmail arama ifadesi (ornek: from:banka.com.tr)
+ *   --takip-aralik=   Takip kontrol araligi, dakika (en az 15)
+ *   --takip-kapat     Otomatik mail takibini kapatir
  *
  * Not: yanit komutunda --atanan verilmezse ve ticket kimseye atanmamissa, ticket ajanin
  * sahibine (BATUHAN kaynagi kullanicisi) otomatik atanir. Ticket zaten atanmissa atamaya dokunulmaz.
@@ -109,6 +113,8 @@ try {
         echo "  --atanan: kullanici_id, ad soyad, ben (BATUHAN kaynagi), ajan (yaniti yazan hesap) veya bos\n";
         echo "  --kaynak: yaniti yazacak kaynak kodu (varsayilan: AI)\n";
         echo "  --onizleme: hicbir kayit yazilmaz, yalnizca yapilacak islem raporlanir (taslak)\n";
+        echo "  --bildir=atanan: (yanit) ic not icin yalniz atanan kisiye bildirim\n";
+        echo "  --takip-sorgu=\"from:x.com\" --takip-aralik=120 | --takip-kapat: otomatik mail takibi (ac/guncelle/yanit)\n";
         exit(0);
     }
 
