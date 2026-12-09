@@ -9,6 +9,7 @@
  */
 
 require_once __DIR__ . '/TicketAjanServis.php';
+require_once __DIR__ . '/GoogleWorkspace.php';
 
 class McpOAuth
 {
@@ -457,6 +458,43 @@ class McpAraclar
                 'bitis'     => ['type' => 'string', 'description' => 'Hatirlatma tarihi ust siniri'],
                 'limit'     => ['type' => 'integer', 'minimum' => 1, 'maximum' => 200],
             ]),
+            'gw_secenekler' => $nesne([]),
+            'gw_kullanici_ara' => $nesne([
+                'ifade'       => ['type' => 'string', 'description' => 'Ad, soyad veya e-posta; bossa ilk kayitlar'],
+                'askidakiler' => ['type' => 'boolean', 'description' => 'false: askidaki hesaplar haric (varsayilan true)'],
+                'limit'       => ['type' => 'integer', 'minimum' => 1, 'maximum' => 200],
+            ]),
+            'gw_kullanici_ac' => $nesne([
+                'ad'       => ['type' => 'string'],
+                'soyad'    => ['type' => 'string'],
+                'alan'     => ['type' => 'string', 'description' => 'Alan adi (gw_secenekler); verilmezse birincil alan'],
+                'eposta'   => ['type' => 'string', 'description' => 'Tam adres; verilmezse ad.soyad@alan uretilir'],
+                'birim'    => ['type' => 'string', 'description' => 'Organizasyon birimi yolu (gw_secenekler), varsayilan "/"'],
+                'sifre_gonder' => ['type' => 'string', 'description' => 'Giris bilgisinin WhatsApp ile gonderilecegi numara (905xxxxxxxxx). Sifre sunucudan dogrudan gider, sonucta donmez'],
+                'onizleme' => $onizleme,
+            ], ['ad', 'soyad', 'sifre_gonder']),
+            'gw_askiya_al' => $nesne([
+                'kullanici' => ['type' => 'string', 'description' => 'E-posta'],
+                'onizleme'  => $onizleme,
+            ], ['kullanici']),
+            'gw_grup_listele' => $nesne([
+                'ifade'     => ['type' => 'string', 'description' => 'Grup adi veya e-postasinda arama'],
+                'kullanici' => ['type' => 'string', 'description' => 'E-posta: yalniz bu kullanicinin uye oldugu gruplar'],
+            ]),
+            'gw_grup_uyeleri' => $nesne([
+                'grup' => ['type' => 'string', 'description' => 'Grup e-postasi'],
+            ], ['grup']),
+            'gw_grup_uye_ekle' => $nesne([
+                'grup'     => ['type' => 'string', 'description' => 'Grup e-postasi'],
+                'uye'      => ['type' => 'string', 'description' => 'Eklenecek e-posta (kullanici, grup veya dis adres)'],
+                'rol'      => ['type' => 'string', 'enum' => ['MEMBER', 'MANAGER'], 'description' => 'Varsayilan MEMBER'],
+                'onizleme' => $onizleme,
+            ], ['grup', 'uye']),
+            'gw_grup_uye_cikar' => $nesne([
+                'grup'     => ['type' => 'string', 'description' => 'Grup e-postasi'],
+                'uye'      => ['type' => 'string', 'description' => 'Cikarilacak e-posta'],
+                'onizleme' => $onizleme,
+            ], ['grup', 'uye']),
         ];
     }
 
@@ -672,7 +710,171 @@ class McpAraclar
                 return komutGorevListele($db, self::secenek($arg, ['atanan', 'durum', 'geciken', 'baslangic', 'bitis', 'limit']), $ajan);
         }
 
+        if (str_starts_with($ad, 'gw_')) {
+            return $this->gwCalistir($ad, $arg);
+        }
+
         throw new Exception("Arac uygulanmamis: {$ad}");
+    }
+
+    /** Google Workspace araçları. Yazma araçları onizleme=true ile yalnız planı döner. */
+    private function gwCalistir(string $ad, array $arg): array
+    {
+        $gw = new GoogleWorkspace($this->db, (int)$this->kullanici['kullanici_id']);
+        if (!$gw->hazirMi()) {
+            throw new Exception($gw->getHata());
+        }
+
+        $metin    = static fn($k) => trim((string)($arg[$k] ?? ''));
+        $onizleme = !empty($arg['onizleme']);
+        $veri     = static function (array $r) {
+            if (!$r['success']) {
+                throw new Exception($r['message']);
+            }
+            return $r['data'];
+        };
+        $eposta   = static function (string $v, string $alan) {
+            if (!filter_var($v, FILTER_VALIDATE_EMAIL)) {
+                throw new Exception("Gecerli bir e-posta verin ({$alan}): {$v}");
+            }
+            return mb_strtolower($v, 'UTF-8');
+        };
+
+        switch ($ad) {
+            case 'gw_secenekler':
+                return ['alan_adlari' => $veri($gw->alanAdlari()), 'birimler' => $veri($gw->birimler())];
+
+            case 'gw_kullanici_ara':
+                $liste = $veri($gw->kullaniciAra($metin('ifade'), (int)($arg['limit'] ?? 20), ($arg['askidakiler'] ?? true) !== false));
+                return ['adet' => count($liste), 'kullanicilar' => $liste];
+
+            case 'gw_grup_listele':
+                $kullanici = $metin('kullanici') !== '' ? $eposta($metin('kullanici'), 'kullanici') : '';
+                $liste = $veri($gw->gruplar($metin('ifade'), $kullanici));
+                return ['adet' => count($liste), 'gruplar' => $liste];
+
+            case 'gw_grup_uyeleri':
+                $grup = $eposta($metin('grup'), 'grup');
+                $liste = $veri($gw->grupUyeleri($grup));
+                return ['grup' => $grup, 'adet' => count($liste), 'uyeler' => $liste];
+
+            case 'gw_kullanici_ac':
+                $ad_ = $metin('ad');
+                $soyad = $metin('soyad');
+                if ($ad_ === '' || $soyad === '') {
+                    throw new Exception('ad ve soyad zorunlu.');
+                }
+                $alanlar = array_column($veri($gw->alanAdlari()), 'alan');
+                $alan = $metin('alan') !== '' ? mb_strtolower($metin('alan'), 'UTF-8') : ($alanlar[0] ?? '');
+                if (!in_array($alan, $alanlar, true)) {
+                    throw new Exception("Alan adi Google'da dogrulanmis degil: {$alan}");
+                }
+                $adres = $metin('eposta') !== ''
+                    ? $eposta($metin('eposta'), 'eposta')
+                    : self::epostaYerel($ad_) . '.' . self::epostaYerel($soyad) . '@' . $alan;
+                if (!in_array(substr(strrchr($adres, '@'), 1), $alanlar, true)) {
+                    throw new Exception("E-posta dogrulanmis bir alan adinda olmali: {$adres}");
+                }
+                $birim = $metin('birim') !== '' ? $metin('birim') : '/';
+                if (!in_array($birim, $veri($gw->birimler()), true)) {
+                    throw new Exception("Organizasyon birimi bulunamadi: {$birim}");
+                }
+                $mevcut = $veri($gw->kullaniciGetir($adres));
+                if ($mevcut) {
+                    throw new Exception("Bu adreste hesap zaten var ({$adres}" . ($mevcut['askida'] ? ', askida' : ', aktif') . '). Islem yapilmadi.');
+                }
+                $telefon = preg_replace('/\D/', '', $metin('sifre_gonder'));
+                if (!preg_match('/^905\d{9}$/', $telefon)) {
+                    throw new Exception('sifre_gonder 905xxxxxxxxx biciminde bir cep telefonu olmali.');
+                }
+
+                $mesaj = static fn(string $sifre) => "Google Workspace hesabınız açıldı.\n\n"
+                    . "Giriş: https://mail.google.com\n"
+                    . "Kullanıcı adı: {$adres}\n"
+                    . "Geçici şifre: {$sifre}\n\n"
+                    . "İlk girişte şifrenizi değiştirmeniz istenecek. Bu mesajdaki şifre yalnız ilk giriş içindir.";
+
+                if ($onizleme) {
+                    return self::onizlemeUyarisi(['onizleme' => true, 'islem' => 'Google hesabi acilacak, giris bilgisi WhatsApp ile gonderilecek',
+                        'eposta' => $adres, 'ad' => $ad_, 'soyad' => $soyad, 'birim' => $birim,
+                        'whatsapp_alici' => $telefon, 'whatsapp_mesaj' => $mesaj('******** (sunucuda uretilir)'),
+                        'not' => 'Ilk giriste sifre degisimi zorunlu; lisans yoksa atanir.']);
+                }
+
+                $sifre = self::geciciSifre();
+                $sonuc = $veri($gw->hesapAc($ad_, $soyad, $adres, $sifre, $birim));
+                $lisans = $gw->lisansAta($adres);
+
+                require_once __DIR__ . '/EntegrasyonHelper.php';
+                $wa = (new EntegrasyonHelper($this->db))->whatsappGonder($telefon, $mesaj($sifre), [$sifre]);
+
+                return [
+                    'acildi'         => true,
+                    'kullanici'      => $sonuc,
+                    'lisans'         => $lisans['success'] ? (!empty($lisans['data']['zaten_vardi']) ? 'zaten vardi' : 'atandi') : 'ATANAMADI: ' . $lisans['message'],
+                    'sifre_degisimi' => 'ilk giriste zorunlu',
+                    'whatsapp'       => $wa['success']
+                        ? "Giris bilgisi {$telefon} numarasina gonderildi."
+                        : "WHATSAPP GONDERILEMEDI ({$wa['message']}). Hesap acik; Admin Console'dan sifre sifirlanip yeniden iletilmeli.",
+                ];
+
+            case 'gw_askiya_al':
+                $kullanici = $eposta($metin('kullanici'), 'kullanici');
+                $mevcut = $veri($gw->kullaniciGetir($kullanici));
+                if (!$mevcut) {
+                    throw new Exception("Google hesabi bulunamadi: {$kullanici}");
+                }
+                if ($mevcut['askida']) {
+                    return ['kullanici' => $kullanici, 'sonuc' => 'Hesap zaten askida, islem yapilmadi.'];
+                }
+                if ($onizleme) {
+                    return self::onizlemeUyarisi(['onizleme' => true, 'islem' => 'Hesap askiya alinacak (silinmez, veri korunur)', 'kullanici' => $mevcut]);
+                }
+                return ['askiya_alindi' => true, 'kullanici' => $veri($gw->askiyaAl($kullanici))];
+
+            case 'gw_grup_uye_ekle':
+            case 'gw_grup_uye_cikar':
+                $grup = $eposta($metin('grup'), 'grup');
+                $uye  = $eposta($metin('uye'), 'uye');
+                $mevcut = $veri($gw->uyelik($grup, $uye));
+                $ekle = $ad === 'gw_grup_uye_ekle';
+
+                if ($ekle && $mevcut) {
+                    return ['grup' => $grup, 'uye' => $uye, 'sonuc' => "Zaten uye (rol: {$mevcut['rol']}), islem yapilmadi."];
+                }
+                if (!$ekle && !$mevcut) {
+                    return ['grup' => $grup, 'uye' => $uye, 'sonuc' => 'Grupta uye degil, islem yapilmadi.'];
+                }
+
+                $rol = strtoupper($metin('rol')) === 'MANAGER' ? 'MANAGER' : 'MEMBER';
+                if ($onizleme) {
+                    return self::onizlemeUyarisi(['onizleme' => true, 'grup' => $grup, 'uye' => $uye,
+                        'islem' => $ekle ? "Gruba {$rol} olarak eklenecek" : "Gruptan cikarilacak (mevcut rol: {$mevcut['rol']})"]);
+                }
+
+                $ekle ? $veri($gw->grupUyeEkle($grup, $uye, $rol)) : $veri($gw->grupUyeCikar($grup, $uye));
+                return ['grup' => $grup, 'uye' => $uye, 'sonuc' => $ekle ? "Gruba {$rol} olarak eklendi." : 'Gruptan cikarildi.'];
+        }
+
+        throw new Exception("Arac uygulanmamis: {$ad}");
+    }
+
+    /** E-posta yerel kısmı: Türkçe karakterler sadeleştirilir, harf/rakam dışı atılır */
+    private static function epostaYerel(string $v): string
+    {
+        $v = strtr(mb_strtolower($v, 'UTF-8'), ['ç' => 'c', 'ğ' => 'g', 'ı' => 'i', 'i̇' => 'i', 'ö' => 'o', 'ş' => 's', 'ü' => 'u', 'â' => 'a', 'î' => 'i', 'û' => 'u']);
+        return preg_replace('/[^a-z0-9]/', '', $v);
+    }
+
+    /** 12 karakter geçici şifre (karışan karakterler yok) */
+    private static function geciciSifre(): string
+    {
+        $harfler = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        $s = '';
+        for ($i = 0; $i < 10; $i++) {
+            $s .= $harfler[random_int(0, strlen($harfler) - 1)];
+        }
+        return $s . random_int(10, 99);
     }
 
     /**

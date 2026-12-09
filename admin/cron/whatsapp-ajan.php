@@ -11,6 +11,11 @@
  *   php admin/cron/whatsapp-ajan.php detay 05551234567 --limit=50
  *   php admin/cron/whatsapp-ajan.php yanit 905551234567 --mesaj-dosya=temp/wa.txt --onizleme
  *   php admin/cron/whatsapp-ajan.php yanit 905551234567 --mesaj-dosya=temp/wa.txt
+ *   php admin/cron/whatsapp-ajan.php gruplar [aranan]
+ *   php admin/cron/whatsapp-ajan.php detay "Grup Adı"            (veya 120363...@g.us)
+ *   php admin/cron/whatsapp-ajan.php yanit 120363...@g.us --mesaj-dosya=temp/wa.txt --onizleme
+ *
+ * Hedef: telefon numarası, grup kimliği (...@g.us) veya grup adı (tek grupla eşleşmeli).
  *
  * Seçenekler:
  *   --limit=N         detay komutunda çekilecek mesaj sayısı (varsayılan: 30)
@@ -35,6 +40,7 @@ require_once __DIR__ . '/../db.php';
 require_once __DIR__ . '/../includes/EntegrasyonHelper.php';
 
 const WA_VARSAYILAN_LIMIT = 30;
+const WA_GRUP_ONBELLEK_SN = 600;   // grup listesi önbelleği (10 dk)
 
 /**
  * Argümanları ayrıştırır: konumsal argümanlar + --anahtar=deger seçenekleri
@@ -81,6 +87,117 @@ function numaraNormalle(string $girdi): string
 }
 
 /**
+ * Grup adı karşılaştırması için Türkçe karakterleri sadeleştirir, küçük harfe çevirir.
+ */
+function metinSade(string $metin): string
+{
+    $metin = mb_strtolower(str_replace(['İ', 'I'], ['i', 'ı'], $metin), 'UTF-8');
+    return trim(strtr($metin, ['ç' => 'c', 'ğ' => 'g', 'ı' => 'i', 'ö' => 'o', 'ş' => 's', 'ü' => 'u']));
+}
+
+/**
+ * Instance'ın üye olduğu WhatsApp gruplarını getirir: [jid, ad, uye_sayisi]
+ * Evolution fetchAllGroups ~30 sn sürer; liste temp/ altında WA_GRUP_ONBELLEK_SN boyunca önbellekte tutulur.
+ */
+function grupListesi(array $kanal): array
+{
+    $onbellek = dirname(__DIR__, 2) . '/temp/wa-gruplar-' . md5($kanal['base_url'] . '|' . $kanal['instance']) . '.json';
+    if (is_file($onbellek) && filemtime($onbellek) > time() - WA_GRUP_ONBELLEK_SN) {
+        $kayit = json_decode((string)file_get_contents($onbellek), true);
+        if (is_array($kayit)) {
+            return $kayit;
+        }
+    }
+
+    $cevap = evolutionCagir($kanal, "/group/fetchAllGroups/{$kanal['instance']}?getParticipants=false", null, 90);
+
+    $gruplar = [];
+    foreach ($cevap as $g) {
+        if (!is_array($g) || empty($g['id'])) {
+            continue;
+        }
+        $gruplar[] = [
+            'jid'        => (string)$g['id'],
+            'ad'         => (string)($g['subject'] ?? ''),
+            'uye_sayisi' => isset($g['size']) ? (int)$g['size'] : null,
+        ];
+    }
+
+    usort($gruplar, static fn(array $a, array $b): int => strcmp(metinSade($a['ad']), metinSade($b['ad'])));
+
+    if (is_dir(dirname($onbellek)) || @mkdir(dirname($onbellek), 0755, true)) {
+        @file_put_contents($onbellek, json_encode($gruplar, JSON_UNESCAPED_UNICODE));
+    }
+    return $gruplar;
+}
+
+/**
+ * Tek grubun bilgisini getirir (hızlı). Instance üye değilse veya grup yoksa null.
+ */
+function grupBilgisi(array $kanal, string $jid): ?array
+{
+    try {
+        $g = evolutionCagir($kanal, "/group/findGroupInfos/{$kanal['instance']}?groupJid=" . urlencode($jid));
+    } catch (Exception $e) {
+        if (str_contains($e->getMessage(), 'HTTP 404')) {
+            return null;
+        }
+        throw $e;
+    }
+    return empty($g['id']) ? null : ['jid' => (string)$g['id'], 'ad' => (string)($g['subject'] ?? '')];
+}
+
+/**
+ * Hedefi çözer: telefon numarası, grup kimliği (...@g.us) veya grup adı.
+ * Dönüş: [tip => kisi|grup, jid, numara, grup_ad]
+ */
+function hedefCoz(array $kanal, string $girdi): array
+{
+    $girdi = trim($girdi);
+
+    if ($girdi === '') {
+        throw new Exception('Telefon numarasi, grup kimligi veya grup adi verilmedi.');
+    }
+
+    // Grup kimliği
+    if (preg_match('/^\d+(-\d+)?@g\.us$/', $girdi)) {
+        $g = grupBilgisi($kanal, $girdi);
+        if ($g === null) {
+            throw new Exception("Grup bulunamadi veya instance bu grubun uyesi degil: {$girdi}");
+        }
+        return ['tip' => 'grup', 'jid' => $girdi, 'numara' => null, 'grup_ad' => $g['ad']];
+    }
+
+    // Harf içermiyorsa telefon numarası
+    if (!preg_match('/\p{L}/u', $girdi)) {
+        $numara = numaraNormalle($girdi);
+        if ($numara === '') {
+            throw new Exception('Gecerli bir telefon numarasi verilmedi.');
+        }
+        return ['tip' => 'kisi', 'jid' => $numara . '@s.whatsapp.net', 'numara' => $numara, 'grup_ad' => null];
+    }
+
+    // Grup adı: önce tam, yoksa kısmi eşleşme; tek grup olmalı
+    $aranan  = metinSade($girdi);
+    $gruplar = grupListesi($kanal);
+    $eslesen = array_values(array_filter($gruplar, static fn(array $g): bool => metinSade($g['ad']) === $aranan));
+    if (!$eslesen) {
+        $eslesen = array_values(array_filter($gruplar, static fn(array $g): bool => str_contains(metinSade($g['ad']), $aranan)));
+    }
+
+    if (count($eslesen) === 1) {
+        return ['tip' => 'grup', 'jid' => $eslesen[0]['jid'], 'numara' => null, 'grup_ad' => $eslesen[0]['ad']];
+    }
+    if (!$eslesen) {
+        throw new Exception("'{$girdi}' ile eslesen grup yok. 'gruplar' komutuyla listeleyin.");
+    }
+    throw new Exception(
+        "'{$girdi}' birden fazla grupla eslesti; grup kimligini (jid) verin: " .
+        implode('; ', array_map(static fn(array $g): string => "{$g['ad']} = {$g['jid']}", array_slice($eslesen, 0, 15)))
+    );
+}
+
+/**
  * Varsayılan WHATSAPP kanalını ve Evolution bağlantı bilgilerini getirir.
  */
 function whatsappKanaliGetir(Database $db): array
@@ -112,13 +229,13 @@ function whatsappKanaliGetir(Database $db): array
 /**
  * Evolution API'ye istek atar.
  */
-function evolutionCagir(array $kanal, string $yol, $govde = null): array
+function evolutionCagir(array $kanal, string $yol, $govde = null, int $zamanAsimi = 30): array
 {
     $url = $kanal['base_url'] . $yol;
 
     $ayar = [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT        => 30,
+        CURLOPT_TIMEOUT        => $zamanAsimi,
         CURLOPT_HTTPHEADER     => ['Content-Type: application/json', 'apikey: ' . $kanal['apikey']],
     ];
 
@@ -199,10 +316,10 @@ function projeIpuclari(Database $db, string $numara, array $mesajlar, ?string $p
 {
     $adaylar = [];
 
-    // --- 1) Telefon -> kullanici -> ticket kaynagi
+    // --- 1) Telefon -> kullanici -> ticket kaynagi (grupta numara yok)
     $son10 = substr($numara, -10);
 
-    $kullanicilar = $db->fetchAll(
+    $kullanicilar = $son10 === '' ? [] : $db->fetchAll(
         "SELECT TOP 5 kullanici_id, kullanici_ad, kullanici_soyad, kullanici_telefon
          FROM kullanicilar
          WHERE kullanici_telefon IS NOT NULL
@@ -342,26 +459,43 @@ function projeIpuclari(Database $db, string $numara, array $mesajlar, ?string $p
 }
 
 /**
- * detay komutu: numaranın yazışma geçmişini ve proje tahminini JSON olarak döner.
+ * gruplar komutu: instance'ın üye olduğu grupları (isteğe bağlı ada göre süzülmüş) listeler.
  */
-function komutDetay(Database $db, string $numaraGirdi, array $secenek): array
+function komutGruplar(Database $db, string $aranan): array
 {
-    $numara = numaraNormalle($numaraGirdi);
+    $gruplar = grupListesi(whatsappKanaliGetir($db));
 
-    if ($numara === '') {
-        throw new Exception('Gecerli bir telefon numarasi verilmedi.');
+    $aranan = metinSade($aranan);
+    if ($aranan !== '') {
+        $gruplar = array_values(array_filter($gruplar, static fn(array $g): bool => str_contains(metinSade($g['ad']), $aranan)));
     }
 
+    return [
+        'komut'   => 'gruplar',
+        'toplam'  => count($gruplar),
+        'gruplar' => array_slice($gruplar, 0, 200),
+    ];
+}
+
+/**
+ * detay komutu: numaranın veya grubun yazışma geçmişini ve proje ipuçlarını JSON olarak döner.
+ */
+function komutDetay(Database $db, string $hedefGirdi, array $secenek): array
+{
     $limit = max(1, min(200, (int)($secenek['limit'] ?? WA_VARSAYILAN_LIMIT)));
-    $jid   = $numara . '@s.whatsapp.net';
     $kanal = whatsappKanaliGetir($db);
+    $hedef = hedefCoz($kanal, $hedefGirdi);
+    $numara = (string)$hedef['numara'];
+    $jid    = $hedef['jid'];
+    $grup   = $hedef['tip'] === 'grup';
 
     // WhatsApp LID'e geçmiş bireysel sohbetlerde key.remoteJid "<lid>@lid" olur,
     // numara ise key.remoteJidAlt alanında durur. Yalnız remoteJid ile arandığında
     // bu sohbetler hiç bulunamaz. Bu yüzden iki alan da sorgulanıp birleştirilir.
+    // Grup sohbetinde remoteJid her zaman grup kimliğidir.
     $kayitlar = [];
     $toplam   = 0;
-    foreach (['remoteJid', 'remoteJidAlt'] as $alan) {
+    foreach ($grup ? ['remoteJid'] : ['remoteJid', 'remoteJidAlt'] as $alan) {
         $cevap = evolutionCagir(
             $kanal,
             "/chat/findMessages/{$kanal['instance']}",
@@ -384,7 +518,7 @@ function komutDetay(Database $db, string $numaraGirdi, array $secenek): array
     $mesajlar = [];
     foreach ($kayitlar as $m) {
         $zaman = (int)($m['messageTimestamp'] ?? 0);
-        $mesajlar[] = [
+        $satir = [
             'tarih' => $zaman > 0 ? date('Y-m-d H:i', $zaman) : null,
             'zaman' => $zaman,
             'yon'   => !empty($m['key']['fromMe']) ? 'giden' : 'gelen',
@@ -392,13 +526,19 @@ function komutDetay(Database $db, string $numaraGirdi, array $secenek): array
             'tur'   => $m['messageType'] ?? null,
             'metin' => mesajMetniCoz($m),
         ];
+        // Grupta yazan üyenin numarası (LID'li üyede numara participantAlt'tadır)
+        if ($grup) {
+            $katilimci = (string)($m['key']['participantAlt'] ?? $m['key']['participant'] ?? '');
+            $satir['yazan_no'] = str_ends_with($katilimci, '@s.whatsapp.net') ? strstr($katilimci, '@', true) : ($katilimci ?: null);
+        }
+        $mesajlar[] = $satir;
     }
 
     usort($mesajlar, static fn(array $a, array $b): int => $a['zaman'] <=> $b['zaman']);
 
-    // Kisi adi: gelen mesajlardaki pushName
+    // Kisi adi: gelen mesajlardaki pushName (grupta tek kişi yok)
     $kisiAdi = null;
-    foreach ($mesajlar as $m) {
+    foreach ($grup ? [] : $mesajlar as $m) {
         if ($m['yon'] === 'gelen' && !empty($m['kisi'])) {
             $kisiAdi = $m['kisi'];
             break;
@@ -413,9 +553,14 @@ function komutDetay(Database $db, string $numaraGirdi, array $secenek): array
         }
     }
 
+    // Grup adı da proje ipucu olabilir (ör. "Digiturk Teknik")
+    $ipucuMetni = $grup ? array_merge($mesajlar, [['metin' => (string)$hedef['grup_ad']]]) : $mesajlar;
+
     return [
         'komut'        => 'detay',
-        'numara'       => $numara,
+        'tip'          => $hedef['tip'],
+        'numara'       => $hedef['numara'],
+        'grup_ad'      => $hedef['grup_ad'],
         'jid'          => $jid,
         'kisi'         => $kisiAdi,
         'kanal'        => ['endpoint' => $kanal['base_url'], 'instance' => $kanal['instance']],
@@ -423,24 +568,18 @@ function komutDetay(Database $db, string $numaraGirdi, array $secenek): array
         'toplam_kayit' => $toplam,
         'son_gelen'    => $sonGelen,
         'mesajlar'     => $mesajlar,
-        'proje'        => projeIpuclari($db, $numara, $mesajlar, $secenek['proje'] ?? null),
+        'proje'        => projeIpuclari($db, $numara, $ipucuMetni, $secenek['proje'] ?? null),
         'uyari'        => $mesajlar
             ? null
-            : 'Bu numara icin Evolution veritabaninda kayit yok. Evolution yalnizca devreye girdigi tarihten sonrasini saklar.',
+            : 'Bu sohbet icin Evolution veritabaninda kayit yok. Evolution yalnizca devreye girdigi tarihten sonrasini saklar.',
     ];
 }
 
 /**
- * yanit komutu: numaraya WhatsApp mesajı gönderir (veya önizler).
+ * yanit komutu: numaraya veya gruba WhatsApp mesajı gönderir (veya önizler).
  */
-function komutYanit(Database $db, string $numaraGirdi, array $secenek): array
+function komutYanit(Database $db, string $hedefGirdi, array $secenek): array
 {
-    $numara = numaraNormalle($numaraGirdi);
-
-    if ($numara === '') {
-        throw new Exception('Gecerli bir telefon numarasi verilmedi.');
-    }
-
     $onizleme = isset($secenek['onizleme']) || isset($secenek['taslak']) || isset($secenek['dry-run']);
 
     $mesaj = '';
@@ -462,12 +601,15 @@ function komutYanit(Database $db, string $numaraGirdi, array $secenek): array
     }
 
     $kanal = whatsappKanaliGetir($db);
+    $hedef = hedefCoz($kanal, $hedefGirdi);
 
     $rapor = [
         'komut'    => 'yanit',
         'mod'      => $onizleme ? 'ONIZLEME (hicbir mesaj gonderilmedi)' : 'GONDERIM',
-        'numara'   => $numara,
-        'jid'      => $numara . '@s.whatsapp.net',
+        'tip'      => $hedef['tip'],
+        'numara'   => $hedef['numara'],
+        'grup_ad'  => $hedef['grup_ad'],
+        'jid'      => $hedef['jid'],
         'kanal'    => ['endpoint' => $kanal['base_url'], 'instance' => $kanal['instance']],
         'karakter' => mb_strlen($mesaj),
         'satir'    => substr_count($mesaj, "\n") + 1,
@@ -484,7 +626,7 @@ function komutYanit(Database $db, string $numaraGirdi, array $secenek): array
     }
 
     $helper = new EntegrasyonHelper($db);
-    $sonuc  = $helper->whatsappGonder($numara, $mesaj);
+    $sonuc  = $helper->whatsappGonder($hedef['tip'] === 'grup' ? $hedef['jid'] : $hedef['numara'], $mesaj);
 
     $rapor['basarili'] = (bool)($sonuc['success'] ?? false);
     $rapor['sonuc']    = $sonuc['message'] ?? null;
@@ -509,10 +651,12 @@ try {
     $db = Database::getInstance();
 
     $cikti = match ($komut) {
-        'detay' => komutDetay($db, $hedef, $secenek),
-        'yanit' => komutYanit($db, $hedef, $secenek),
+        'detay'   => komutDetay($db, $hedef, $secenek),
+        'yanit'   => komutYanit($db, $hedef, $secenek),
+        'gruplar' => komutGruplar($db, $hedef),
         default => throw new Exception(
-            "Bilinmeyen komut: '{$komut}'. Kullanilabilir: detay, yanit\n" .
+            "Bilinmeyen komut: '{$komut}'. Kullanilabilir: detay, yanit, gruplar\n" .
+            "  php admin/cron/whatsapp-ajan.php gruplar [aranan]\n" .
             "  php admin/cron/whatsapp-ajan.php detay 905551234567\n" .
             "  php admin/cron/whatsapp-ajan.php yanit 905551234567 --mesaj-dosya=temp/wa.txt --onizleme"
         ),

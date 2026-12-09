@@ -19,6 +19,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     header('Content-Type: application/json; charset=utf-8');
     $action = $_POST['action'] ?? '';
 
+    // Kişisel pano bölümleri yalnız Bilgi İşlem (departman 1) içindir
+    $kisiselActionlar = ['kisisel_istatistik', 'takvim', 'gun', 'takip', 'onay', 'cron_bugun', 'hizli_ara', 'hizli_ekle'];
+    if (in_array($action, $kisiselActionlar, true) && !$isAdmin) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Bu işlem için yetkiniz yok']);
+        exit;
+    }
+
+    // [Takip] ile başlayan konu (LIKE'ta [ kaçışı)
+    $takipKosul = "t.Tickets_konu LIKE N'[[]Takip]%'";
+
+    // Onay bekleyen AI taslağı: oturum yanıt/onay bekliyor, ticket açık ve AI'nin son işleminden
+    // sonra ticket'a (iç not dışında) mesaj yazılmamış. Yanıtı verilmiş/kapanmış oturumlar sayılmaz.
+    $onayKosul = "o.Durum = 1 AND ad.Tanim_AI_Durumlari_kod IN ('yanit_bekliyor', 'onay_bekliyor')
+        AND td.Ticket_Durumlar_kapatma_durumu = 0
+        AND NOT EXISTS (SELECT 1 FROM Ticket_Mesajlar m
+                        WHERE m.Ticket_Mesajlar_ticket_id = t.Tickets_id AND m.Durum = 1
+                          AND m.Ticket_Mesajlar_ic_not = 0
+                          AND m.OlusturmaTarihi > o.Ticket_AI_Oturumlari_son_islem)";
+    $onayFrom = "FROM Ticket_AI_Oturumlari o
+        INNER JOIN Tanim_AI_Durumlari ad ON ad.Tanim_AI_Durumlari_id = o.Ticket_AI_Oturumlari_durum_id
+        INNER JOIN Tickets t ON t.Tickets_id = o.Ticket_AI_Oturumlari_ticket_id AND t.Durum = 1
+        INNER JOIN Ticket_Durumlar td ON td.Ticket_Durumlar_id = t.Tickets_durum_id";
+
+    // Hızlı ekleme: TicketAjanServis komutları panel kullanıcısı adına çalışır
+    $panelAjan = function () use ($db, $kullaniciId) {
+        require_once __DIR__ . '/../includes/TicketAjanServis.php';
+        $k = $db->fetchOne("
+            SELECT kullanici_id, kullanici_ad, kullanici_soyad, kullanici_departman_id
+            FROM kullanicilar WHERE kullanici_id = ? AND kullanici_durum = 1
+        ", [$kullaniciId]);
+        if (!$k) {
+            throw new Exception('Kullanıcı bulunamadı');
+        }
+        return ['kullanici' => $k, 'sahip' => $k, 'yetki' => ['is_admin' => true]];
+    };
+
     try {
         switch ($action) {
             case 'dashboard_stats':
@@ -62,26 +99,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                       AND o.Ticket_Oncelikler_ad = N'Acil'
                 ", $params)['sayi'] ?? 0;
 
-                // Bu hafta kapatılan
-                $kapatilan = $db->fetchOne("
-                    SELECT COUNT(*) as sayi FROM Tickets t
-                    INNER JOIN Ticket_Durumlar d ON t.Tickets_durum_id = d.Ticket_Durumlar_id
-                    WHERE $baseWhere AND d.Ticket_Durumlar_kapatma_durumu = 1
-                      AND t.Tickets_kapanis_tarihi >= DATEADD(DAY, -7, GETDATE())
-                ", $params)['sayi'] ?? 0;
-
-                // Toplam ticket
-                $toplamTicket = $db->fetchOne("
-                    SELECT COUNT(*) as sayi FROM Tickets t WHERE $baseWhere
-                ", $params)['sayi'] ?? 0;
-
                 echo json_encode(['success' => true, 'data' => [
                     'acik_ticket'   => intval($acikTicket),
                     'bana_atanan'   => intval($banaAtanan),
                     'bugun_acilan'  => intval($bugunAcilan),
                     'acil_ticket'   => intval($acilTicket),
-                    'kapatilan_hafta' => intval($kapatilan),
-                    'toplam_ticket' => intval($toplamTicket),
                 ]]);
                 break;
 
@@ -157,6 +179,280 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $data]);
                 break;
 
+            // ── Kişisel pano ──────────────────────────────────────────
+            case 'kisisel_istatistik':
+                $onay = $db->fetchOne("SELECT COUNT(*) AS sayi $onayFrom WHERE $onayKosul")['sayi'] ?? 0;
+
+                $takip = $db->fetchOne("
+                    SELECT COUNT(*) AS toplam,
+                           SUM(CASE WHEN t.Tickets_kaynak_id IS NULL THEN 1 ELSE 0 END) AS proje_disi
+                    FROM Tickets t
+                    INNER JOIN Ticket_Durumlar d ON t.Tickets_durum_id = d.Ticket_Durumlar_id
+                    WHERE t.Durum = 1 AND d.Ticket_Durumlar_kapatma_durumu = 0 AND $takipKosul
+                ") ?: [];
+
+                $cronHata = $db->fetchOne("
+                    SELECT COUNT(*) AS sayi FROM CronCalismaLog
+                    WHERE CronCalismaLog_BaslangicTarihi >= CAST(GETDATE() AS DATE)
+                      AND CronCalismaLog_CalismaDurum = 2
+                ")['sayi'] ?? 0;
+
+                $aiHata = $db->fetchOne("
+                    SELECT COUNT(*) AS sayi FROM Ticket_AI_Oturumlari o
+                    INNER JOIN Tanim_AI_Durumlari d ON d.Tanim_AI_Durumlari_id = o.Ticket_AI_Oturumlari_durum_id
+                    WHERE o.Durum = 1 AND d.Tanim_AI_Durumlari_kod = 'hata'
+                      AND o.Ticket_AI_Oturumlari_son_islem >= CAST(GETDATE() AS DATE)
+                ")['sayi'] ?? 0;
+
+                echo json_encode(['success' => true, 'data' => [
+                    'onay_bekleyen' => intval($onay),
+                    'takip'         => intval($takip['toplam'] ?? 0),
+                    'takip_proje_disi' => intval($takip['proje_disi'] ?? 0),
+                    'cron_hata'     => intval($cronHata) + intval($aiHata),
+                ]]);
+                break;
+
+            case 'takvim':
+                $yil = (int)($_POST['yil'] ?? 0);
+                $ay  = (int)($_POST['ay'] ?? 0);
+                if ($yil < 2000 || $yil > 2100 || $ay < 1 || $ay > 12) {
+                    throw new Exception('Geçersiz ay');
+                }
+                $bas = sprintf('%04d-%02d-01', $yil, $ay);
+                $bit = date('Y-m-d', strtotime($bas . ' +1 month'));
+
+                $data = $db->fetchAll("
+                    SELECT CONVERT(VARCHAR(10), g.Ticket_Gorevler_hatirlatma_tarihi, 23) AS gun,
+                           SUM(CASE WHEN $takipKosul THEN 0 ELSE 1 END) AS gorev,
+                           SUM(CASE WHEN $takipKosul THEN 1 ELSE 0 END) AS takip
+                    FROM Ticket_Gorevler g
+                    INNER JOIN Tickets t ON t.Tickets_id = g.Ticket_Gorevler_ticket_id AND t.Durum = 1
+                    LEFT JOIN Ticket_Durumlar gd ON gd.Ticket_Durumlar_id = g.Ticket_Gorevler_durum_id
+                    WHERE g.Durum = 1 AND ISNULL(gd.Ticket_Durumlar_kapatma_durumu, 0) = 0
+                      AND g.Ticket_Gorevler_hatirlatma_tarihi >= ? AND g.Ticket_Gorevler_hatirlatma_tarihi < ?
+                    GROUP BY CONVERT(VARCHAR(10), g.Ticket_Gorevler_hatirlatma_tarihi, 23)
+                ", [$bas, $bit]);
+                echo json_encode(['success' => true, 'data' => $data]);
+                break;
+
+            case 'gun':
+                $tarih = (string)($_POST['tarih'] ?? '');
+                $dt = DateTime::createFromFormat('!Y-m-d', $tarih);
+                if (!$dt || $dt->format('Y-m-d') !== $tarih) {
+                    throw new Exception('Geçersiz tarih');
+                }
+                $bas = $tarih;
+                $bit = $dt->modify('+1 day')->format('Y-m-d');
+
+                // Saat akışı: görev hatırlatmaları, bana atanmış / [Takip] ticket mesajları,
+                // AI yanıtları (ticket başına gün özeti) ve hatalı cron çalışmaları
+                $data = $db->fetchAll("
+                    SELECT TOP 200 CONVERT(VARCHAR(5), x.zaman, 108) AS saat, x.tur, x.ticket_id, x.ticket_no, x.baslik, x.detay
+                    FROM (
+                        SELECT g.Ticket_Gorevler_hatirlatma_tarihi AS zaman, CAST('gorev' AS VARCHAR(10)) AS tur,
+                               t.Tickets_id AS ticket_id, t.Tickets_no AS ticket_no,
+                               CAST(g.Ticket_Gorevler_baslik AS NVARCHAR(400)) AS baslik,
+                               CAST(t.Tickets_konu AS NVARCHAR(400)) AS detay
+                        FROM Ticket_Gorevler g
+                        INNER JOIN Tickets t ON t.Tickets_id = g.Ticket_Gorevler_ticket_id AND t.Durum = 1
+                        WHERE g.Durum = 1
+                          AND g.Ticket_Gorevler_hatirlatma_tarihi >= ? AND g.Ticket_Gorevler_hatirlatma_tarihi < ?
+
+                        UNION ALL
+                        SELECT m.OlusturmaTarihi,
+                               CAST(CASE WHEN m.Ticket_Mesajlar_ic_not = 1 THEN 'ic_not' ELSE 'mesaj' END AS VARCHAR(10)),
+                               t.Tickets_id, t.Tickets_no,
+                               CAST(t.Tickets_konu AS NVARCHAR(400)),
+                               CAST(COALESCE(NULLIF(LTRIM(RTRIM(ISNULL(k.kullanici_ad, '') + ' ' + ISNULL(k.kullanici_soyad, ''))), ''),
+                                             LTRIM(RTRIM(ISNULL(m.Ticket_Mesajlar_yazan_ad, '') + ' ' + ISNULL(m.Ticket_Mesajlar_yazan_soyad, '')))) AS NVARCHAR(400))
+                        FROM Ticket_Mesajlar m
+                        INNER JOIN Tickets t ON t.Tickets_id = m.Ticket_Mesajlar_ticket_id AND t.Durum = 1
+                        LEFT JOIN kullanicilar k ON k.kullanici_id = m.Ticket_Mesajlar_yazan_kul_id
+                        WHERE m.Durum = 1
+                          AND m.OlusturmaTarihi >= ? AND m.OlusturmaTarihi < ?
+                          AND (t.Tickets_atanan_kullanici_id = ? OR $takipKosul)
+
+                        UNION ALL
+                        SELECT MIN(am.OlusturmaTarihi), CAST('ai' AS VARCHAR(10)),
+                               t.Tickets_id, t.Tickets_no,
+                               CAST(t.Tickets_konu AS NVARCHAR(400)),
+                               CAST(CAST(COUNT(*) AS VARCHAR(10)) + ' AI yanıtı' AS NVARCHAR(400))
+                        FROM Ticket_AI_Mesajlar am
+                        INNER JOIN Ticket_AI_Oturumlari o ON o.Ticket_AI_Oturumlari_id = am.Ticket_AI_Mesajlar_oturum_id
+                        INNER JOIN Tickets t ON t.Tickets_id = o.Ticket_AI_Oturumlari_ticket_id AND t.Durum = 1
+                        WHERE am.Ticket_AI_Mesajlar_rol = 'asistan'
+                          AND am.OlusturmaTarihi >= ? AND am.OlusturmaTarihi < ?
+                        GROUP BY t.Tickets_id, t.Tickets_no, t.Tickets_konu
+
+                        UNION ALL
+                        SELECT l.CronCalismaLog_BaslangicTarihi, CAST('cron_hata' AS VARCHAR(10)),
+                               NULL, NULL,
+                               CAST(cg.CronGorevler_Ad AS NVARCHAR(400)),
+                               CAST(LEFT(ISNULL(l.CronCalismaLog_Sonuc, ''), 300) AS NVARCHAR(400))
+                        FROM CronCalismaLog l
+                        INNER JOIN CronGorevler cg ON cg.CronGorevler_Id = l.CronCalismaLog_GorevId
+                        WHERE l.CronCalismaLog_CalismaDurum = 2
+                          AND l.CronCalismaLog_BaslangicTarihi >= ? AND l.CronCalismaLog_BaslangicTarihi < ?
+                    ) x
+                    ORDER BY x.zaman
+                ", [$bas, $bit, $bas, $bit, $kullaniciId, $bas, $bit, $bas, $bit]);
+
+                $gorevler = $db->fetchAll("
+                    SELECT g.Ticket_Gorevler_id, g.Ticket_Gorevler_baslik AS baslik,
+                           CONVERT(VARCHAR(5), g.Ticket_Gorevler_hatirlatma_tarihi, 108) AS saat,
+                           t.Tickets_id, t.Tickets_no, t.Tickets_konu,
+                           CAST(ISNULL(gd.Ticket_Durumlar_kapatma_durumu, 0) AS INT) AS kapali,
+                           CAST(CASE WHEN $takipKosul THEN 1 ELSE 0 END AS INT) AS takip
+                    FROM Ticket_Gorevler g
+                    INNER JOIN Tickets t ON t.Tickets_id = g.Ticket_Gorevler_ticket_id AND t.Durum = 1
+                    LEFT JOIN Ticket_Durumlar gd ON gd.Ticket_Durumlar_id = g.Ticket_Gorevler_durum_id
+                    WHERE g.Durum = 1
+                      AND g.Ticket_Gorevler_hatirlatma_tarihi >= ? AND g.Ticket_Gorevler_hatirlatma_tarihi < ?
+                    ORDER BY g.Ticket_Gorevler_hatirlatma_tarihi
+                ", [$bas, $bit]);
+
+                echo json_encode(['success' => true, 'data' => ['akis' => $data, 'gorevler' => $gorevler]]);
+                break;
+
+            case 'takip':
+                $data = $db->fetchAll("
+                    SELECT TOP 20
+                        t.Tickets_id, t.Tickets_no, t.Tickets_konu,
+                        kay.Ticket_Kaynak_ad AS proje,
+                        d.Ticket_Durumlar_ad AS durum_ad, d.Ticket_Durumlar_renk AS durum_renk,
+                        sg.baslik AS sonraki_gorev,
+                        CONVERT(VARCHAR(16), sg.tarih, 120) AS sonraki_tarih,
+                        CONVERT(VARCHAR(16), COALESCE(t.Tickets_son_yanit_tarihi, t.GuncellemeTarihi, t.OlusturmaTarihi), 120) AS son_hareket
+                    FROM Tickets t
+                    INNER JOIN Ticket_Durumlar d ON t.Tickets_durum_id = d.Ticket_Durumlar_id
+                    LEFT JOIN Ticket_Kaynak kay ON kay.Ticket_Kaynak_id = t.Tickets_kaynak_id
+                    OUTER APPLY (
+                        SELECT TOP 1 g.Ticket_Gorevler_baslik AS baslik, g.Ticket_Gorevler_hatirlatma_tarihi AS tarih
+                        FROM Ticket_Gorevler g
+                        LEFT JOIN Ticket_Durumlar gd ON gd.Ticket_Durumlar_id = g.Ticket_Gorevler_durum_id
+                        WHERE g.Ticket_Gorevler_ticket_id = t.Tickets_id AND g.Durum = 1
+                          AND ISNULL(gd.Ticket_Durumlar_kapatma_durumu, 0) = 0
+                        ORDER BY CASE WHEN g.Ticket_Gorevler_hatirlatma_tarihi IS NULL THEN 1 ELSE 0 END,
+                                 g.Ticket_Gorevler_hatirlatma_tarihi
+                    ) sg
+                    WHERE t.Durum = 1 AND d.Ticket_Durumlar_kapatma_durumu = 0 AND $takipKosul
+                    ORDER BY CASE WHEN sg.tarih IS NULL THEN 1 ELSE 0 END, sg.tarih,
+                             COALESCE(t.Tickets_son_yanit_tarihi, t.GuncellemeTarihi, t.OlusturmaTarihi) DESC
+                ");
+                echo json_encode(['success' => true, 'data' => $data]);
+                break;
+
+            case 'onay':
+                $data = $db->fetchAll("
+                    SELECT TOP 20
+                        t.Tickets_id, t.Tickets_no, t.Tickets_konu,
+                        ad.Tanim_AI_Durumlari_ad AS durum_ad, ad.Tanim_AI_Durumlari_renk AS durum_renk,
+                        CONVERT(VARCHAR(16), o.Ticket_AI_Oturumlari_son_islem, 120) AS son_islem
+                    $onayFrom
+                    WHERE $onayKosul
+                    ORDER BY o.Ticket_AI_Oturumlari_son_islem DESC
+                ");
+                echo json_encode(['success' => true, 'data' => $data]);
+                break;
+
+            case 'cron_bugun':
+                $data = $db->fetchAll("
+                    SELECT g.CronGorevler_Ad AS ad, g.CronGorevler_GorevKodu AS kod,
+                           ISNULL(x.calisma, 0) AS calisma, ISNULL(x.hata, 0) AS hata, ISNULL(x.calisan, 0) AS calisan,
+                           CONVERT(VARCHAR(16), x.son, 120) AS son
+                    FROM CronGorevler g
+                    OUTER APPLY (
+                        SELECT COUNT(*) AS calisma,
+                               SUM(CASE WHEN l.CronCalismaLog_CalismaDurum = 2 THEN 1 ELSE 0 END) AS hata,
+                               SUM(CASE WHEN l.CronCalismaLog_CalismaDurum = 0 THEN 1 ELSE 0 END) AS calisan,
+                               MAX(l.CronCalismaLog_BaslangicTarihi) AS son
+                        FROM CronCalismaLog l
+                        WHERE l.CronCalismaLog_GorevId = g.CronGorevler_Id
+                          AND l.CronCalismaLog_BaslangicTarihi >= CAST(GETDATE() AS DATE)
+                    ) x
+                    WHERE g.Durum = 1
+                    ORDER BY g.CronGorevler_Ad
+                ");
+
+                $aiHata = $db->fetchAll("
+                    SELECT TOP 5 t.Tickets_id, t.Tickets_no,
+                           LEFT(ISNULL(o.Ticket_AI_Oturumlari_son_hata, ''), 200) AS hata,
+                           CONVERT(VARCHAR(16), o.Ticket_AI_Oturumlari_son_islem, 120) AS son
+                    FROM Ticket_AI_Oturumlari o
+                    INNER JOIN Tanim_AI_Durumlari d ON d.Tanim_AI_Durumlari_id = o.Ticket_AI_Oturumlari_durum_id
+                    INNER JOIN Tickets t ON t.Tickets_id = o.Ticket_AI_Oturumlari_ticket_id
+                    WHERE o.Durum = 1 AND d.Tanim_AI_Durumlari_kod = 'hata'
+                      AND o.Ticket_AI_Oturumlari_son_islem >= CAST(GETDATE() AS DATE)
+                    ORDER BY o.Ticket_AI_Oturumlari_son_islem DESC
+                ");
+
+                echo json_encode(['success' => true, 'data' => ['cron' => $data, 'ai_hata' => $aiHata]]);
+                break;
+
+            case 'hizli_ara':
+                $baslik = trim((string)($_POST['baslik'] ?? ''));
+                if (mb_strlen($baslik, 'UTF-8') < 3) {
+                    throw new Exception('Başlık en az 3 karakter olmalı');
+                }
+                $ajan  = $panelAjan();
+                $sonuc = komutAra($db, preg_replace('/^\[Takip\]\s*/iu', '', $baslik), ['limit' => 10], $ajan);
+
+                // Ekleme yalnız bu başlık arandıktan sonra yapılabilir
+                $_SESSION['dashboard_hizli_ara'] = mb_strtolower($baslik, 'UTF-8');
+                echo json_encode(['success' => true, 'data' => $sonuc['ticketlar']]);
+                break;
+
+            case 'hizli_ekle':
+                $baslik = trim((string)($_POST['baslik'] ?? ''));
+                $proje  = trim((string)($_POST['proje'] ?? ''));
+                $hatirlatma = trim((string)($_POST['hatirlatma'] ?? ''));
+                $not    = trim((string)($_POST['not'] ?? ''));
+
+                if (mb_strlen($baslik, 'UTF-8') < 3) {
+                    throw new Exception('Başlık en az 3 karakter olmalı');
+                }
+                if (($_SESSION['dashboard_hizli_ara'] ?? '') !== mb_strtolower($baslik, 'UTF-8')) {
+                    throw new Exception('Eklemeden önce bu başlıkla mevcut kayıt araması yapın');
+                }
+
+                $ajan = $panelAjan();
+                $konu = preg_match('/^\[Takip\]/iu', $baslik) ? $baslik : '[Takip] ' . $baslik;
+                $gorevBaslik = trim(preg_replace('/^\[Takip\]\s*/iu', '', $baslik));
+
+                // Hatırlatma tarihini ticket açılmadan doğrula (yarım kayıt kalmasın)
+                if ($hatirlatma !== '') {
+                    $tarih = GorevHatirlatma::tarihCoz($db, $hatirlatma);
+                    if ($tarih <= app_now()) {
+                        throw new Exception('Hatırlatma tarihi geçmişte olamaz');
+                    }
+                }
+
+                $acilis = komutAc($db, $ajan, $konu, $not !== '' ? $not : $gorevBaslik, '', [
+                    'proje'  => $proje !== '' ? $proje : null,
+                    'durum'  => 'Beklemede',
+                    'atanan' => 'ben',
+                ]);
+                unset($_SESSION['dashboard_hizli_ara']);
+
+                $gorevHata = null;
+                if ($hatirlatma !== '') {
+                    try {
+                        komutGorevEkle($db, (int)$acilis['ticket_id'], $ajan, [
+                            'baslik'     => $gorevBaslik,
+                            'hatirlatma' => $hatirlatma,
+                        ], dirname(__DIR__, 2));
+                    } catch (Exception $e) {
+                        $gorevHata = $e->getMessage();
+                    }
+                }
+
+                echo json_encode(['success' => true, 'data' => [
+                    'ticket_id'  => (int)$acilis['ticket_id'],
+                    'ticket_no'  => $acilis['ticket_no'],
+                    'gorev_hata' => $gorevHata,
+                ]]);
+                break;
+
             default:
                 echo json_encode(['success' => false, 'message' => 'Geçersiz işlem']);
         }
@@ -178,6 +474,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <link rel="stylesheet" href="/admin/assets/css/adminlte.min.css">
     <link href="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.min.css" rel="stylesheet">
     <link rel="stylesheet" href="/admin/assets/css/custom.css">
+    <?php if ($isAdmin): ?>
+    <link href="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/css/select2.min.css" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/select2-bootstrap-5-theme@1.3.0/dist/select2-bootstrap-5-theme.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="/admin/assets/css/dashboard.css?v=<?= @filemtime(__DIR__ . '/../assets/css/dashboard.css') ?>">
+    <?php endif; ?>
     <style>
         .dashboard-card { transition: transform 0.2s, box-shadow 0.2s; border: none; }
         .dashboard-card:hover { transform: translateY(-3px); box-shadow: 0 8px 25px rgba(0,0,0,0.1); }
@@ -185,18 +486,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         .small-box .inner p { font-size: 0.9rem; }
         .table-dashboard th { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.5px; color: #6c757d; border-top: none; }
         .table-dashboard td { font-size: 0.85rem; vertical-align: middle; }
-        .welcome-banner {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: #fff;
-            border-radius: 10px;
-            padding: 1.5rem 2rem;
-            margin-bottom: 1.5rem;
-        }
-        .welcome-banner h2 { font-weight: 700; margin-bottom: 0.25rem; }
-        .welcome-banner p { opacity: 0.85; margin-bottom: 0; }
-        .stat-mini { text-align: center; padding: 0.75rem; }
-        .stat-mini .stat-val { font-size: 1.5rem; font-weight: 700; }
-        .stat-mini .stat-lbl { font-size: 0.75rem; color: #6c757d; text-transform: uppercase; }
     </style>
 </head>
 <body class="layout-fixed sidebar-expand-lg sidebar-open bg-body-tertiary">
@@ -207,32 +496,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <main class="app-main">
             <div class="app-content">
                 <div class="container-fluid">
-
-                    <!-- Hoşgeldin Bandı -->
-                    <div class="welcome-banner">
-                        <div class="d-flex justify-content-between align-items-center flex-wrap">
-                            <div>
-                                <h2><i class="bi bi-hand-wave me-2"></i>Hoş geldin, <?= htmlspecialchars($user['kullanici_ad'] ?? '') ?>!</h2>
-                                <p><i class="bi bi-calendar3 me-1"></i> <?= strftime('%d %B %Y, %A') ?: date('d.m.Y') ?></p>
-                            </div>
-                            <div class="d-none d-md-flex gap-3 mt-2 mt-md-0 align-items-center">
-                                <div class="stat-mini">
-                                    <div class="stat-val text-white" id="mini_toplam">-</div>
-                                    <div class="stat-lbl text-white-50">Toplam Ticket</div>
-                                </div>
-                                <div class="stat-mini">
-                                    <div class="stat-val text-white" id="mini_kapatilan">-</div>
-                                    <div class="stat-lbl text-white-50">Bu Hafta Kapatılan</div>
-                                </div>
-                                <div class="d-flex flex-column align-items-center gap-1 ms-2">
-                                    <button id="btn-manual-refresh" class="btn btn-sm btn-light btn-outline-light" title="Şimdi Yenile">
-                                        <i class="bi bi-arrow-clockwise"></i>
-                                    </button>
-                                    <span class="badge text-bg-secondary" id="refresh-badge" style="font-size:0.7rem;min-width:32px;">60s</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
 
                     <!-- InfoBox'lar -->
                     <div class="row mb-4">
@@ -285,6 +548,194 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </div>
                         </div>
                     </div>
+
+                    <?php if ($isAdmin): ?>
+                    <!-- Kişisel InfoBox'lar (yalnız Bilgi İşlem) -->
+                    <div class="row mb-4">
+                        <div class="col-6 col-lg">
+                            <div class="small-box text-bg-primary dashboard-card">
+                                <div class="inner">
+                                    <h3><i class="bi bi-chat-square-dots"></i></h3>
+                                    <p>AI Asistan</p>
+                                </div>
+                                <div class="small-box-icon"><i class="bi bi-stars"></i></div>
+                                <a href="/admin/ai-asistan" class="small-box-footer link-light link-underline-opacity-0 link-underline-opacity-50-hover">
+                                    Yeni Sohbet <i class="bi bi-arrow-right-circle ms-1"></i>
+                                </a>
+                            </div>
+                        </div>
+                        <div class="col-6 col-lg">
+                            <div class="small-box text-bg-info dashboard-card">
+                                <div class="inner">
+                                    <h3 id="ib_onay">-</h3>
+                                    <p>Onay Bekleyen</p>
+                                </div>
+                                <div class="small-box-icon"><i class="bi bi-robot"></i></div>
+                                <a href="#kart_onay" class="small-box-footer link-light link-underline-opacity-0 link-underline-opacity-50-hover">
+                                    Kuyruğa Git <i class="bi bi-arrow-down-circle ms-1"></i>
+                                </a>
+                            </div>
+                        </div>
+                        <div class="col-6 col-lg">
+                            <div class="small-box text-bg-secondary dashboard-card">
+                                <div class="inner">
+                                    <h3 id="ib_takip">-</h3>
+                                    <p>Takip Edilen <small id="ib_takip_proje_disi" class="opacity-75"></small></p>
+                                </div>
+                                <div class="small-box-icon"><i class="bi bi-binoculars"></i></div>
+                                <a href="#kart_takip" class="small-box-footer link-light link-underline-opacity-0 link-underline-opacity-50-hover">
+                                    Takiplere Git <i class="bi bi-arrow-down-circle ms-1"></i>
+                                </a>
+                            </div>
+                        </div>
+                        <div class="col-6 col-lg">
+                            <div class="small-box text-bg-dark dashboard-card" id="kutu_cron">
+                                <div class="inner">
+                                    <h3 id="ib_cron_hata">-</h3>
+                                    <p>Bugün Cron / AI Hatası</p>
+                                </div>
+                                <div class="small-box-icon"><i class="bi bi-gear-wide-connected"></i></div>
+                                <a href="#kart_cron" class="small-box-footer link-light link-underline-opacity-0 link-underline-opacity-50-hover">
+                                    Sonuçlara Git <i class="bi bi-arrow-down-circle ms-1"></i>
+                                </a>
+                            </div>
+                        </div>
+                        <div class="col-6 col-lg">
+                            <div class="small-box text-bg-light dashboard-card border">
+                                <div class="inner">
+                                    <h3><i class="bi bi-lightning-charge"></i></h3>
+                                    <p>Hızlı İş Ekle</p>
+                                </div>
+                                <div class="small-box-icon"><i class="bi bi-plus-square"></i></div>
+                                <a href="#" id="btn_hizli_ac" class="small-box-footer link-dark link-underline-opacity-0 link-underline-opacity-50-hover">
+                                    Formu Aç <i class="bi bi-arrow-down-circle ms-1"></i>
+                                </a>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Hızlı iş ekleme (açılır panel) -->
+                    <div class="collapse mb-4" id="panel_hizli">
+                        <div class="card dashboard-card">
+                            <div class="card-header">
+                                <h3 class="card-title mb-0"><i class="bi bi-lightning-charge me-2"></i>Hızlı İş Ekle <small class="text-muted">— [Takip] ticket + görev olarak açılır</small></h3>
+                            </div>
+                            <div class="card-body">
+                                <form id="form_hizli" autocomplete="off">
+                                    <div class="row g-3">
+                                        <div class="col-lg-5">
+                                            <label class="form-label" for="hizli_baslik">Başlık <span class="text-danger">*</span></label>
+                                            <input type="text" class="form-control" id="hizli_baslik" maxlength="190" placeholder="Örn: Tamrenk - bayi sitesi ödemesi" required>
+                                        </div>
+                                        <div class="col-lg-3">
+                                            <label class="form-label" for="hizli_proje">Proje</label>
+                                            <select class="form-select" id="hizli_proje">
+                                                <option value="">Panel (proje dışı)</option>
+                                                <?php foreach ($db->fetchAll("SELECT Ticket_Kaynak_kod, Ticket_Kaynak_ad FROM Ticket_Kaynak WHERE Durum = 1 AND Ticket_Kaynak_tip = 'web' ORDER BY Ticket_Kaynak_ad") as $p): ?>
+                                                <option value="<?= htmlspecialchars($p['Ticket_Kaynak_kod']) ?>"><?= htmlspecialchars($p['Ticket_Kaynak_ad']) ?></option>
+                                                <?php endforeach; ?>
+                                            </select>
+                                        </div>
+                                        <div class="col-lg-4">
+                                            <label class="form-label" for="hizli_hatirlatma">Hatırlatma</label>
+                                            <input type="datetime-local" class="form-control" id="hizli_hatirlatma">
+                                        </div>
+                                        <div class="col-12">
+                                            <label class="form-label" for="hizli_not">Not</label>
+                                            <textarea class="form-control" id="hizli_not" rows="3" placeholder="Muhatap, beklenen şey, sıradaki adım…"></textarea>
+                                        </div>
+                                    </div>
+                                    <div class="d-flex gap-2 mt-3">
+                                        <button type="button" class="btn btn-outline-primary" id="btn_hizli_ara"><i class="bi bi-search me-1"></i>Mevcut Kayıtları Ara</button>
+                                        <button type="submit" class="btn btn-success" id="btn_hizli_ekle" disabled><i class="bi bi-plus-lg me-1"></i>Ekle</button>
+                                    </div>
+                                    <div id="hizli_sonuc" class="mt-3"></div>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Takvim + saat akışı -->
+                    <div class="row mb-4">
+                        <div class="col-lg-5 mb-4 mb-lg-0">
+                            <div class="card dashboard-card h-100">
+                                <div class="card-header d-flex justify-content-between align-items-center">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="takvim_onceki" title="Önceki ay"><i class="bi bi-chevron-left"></i></button>
+                                    <h3 class="card-title mb-0" id="takvim_baslik">-</h3>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="takvim_sonraki" title="Sonraki ay"><i class="bi bi-chevron-right"></i></button>
+                                </div>
+                                <div class="card-body p-2">
+                                    <div class="takvim" id="takvim"></div>
+                                    <div class="small text-muted mt-2 px-1">
+                                        <span class="takvim-nokta nokta-gorev"></span> Görev hatırlatması
+                                        <span class="takvim-nokta nokta-takip ms-3"></span> Takip
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-lg-7">
+                            <div class="card dashboard-card h-100">
+                                <div class="card-header">
+                                    <h3 class="card-title mb-0"><i class="bi bi-clock-history me-2"></i>Saat Akışı <small class="text-muted" id="akis_tarih"></small></h3>
+                                </div>
+                                <div class="card-body akis-govde" id="akis">
+                                    <div class="text-center text-muted py-3">Yükleniyor...</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Takip + onay kuyruğu -->
+                    <div class="row mb-4">
+                        <div class="col-lg-6 mb-4 mb-lg-0" id="kart_takip">
+                            <div class="card dashboard-card h-100">
+                                <div class="card-header">
+                                    <h3 class="card-title mb-0"><i class="bi bi-binoculars me-2"></i>Takip Edilen İşler</h3>
+                                </div>
+                                <div class="card-body p-0">
+                                    <div class="table-responsive">
+                                        <table class="table table-hover table-dashboard mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th>Konu</th>
+                                                    <th>Proje</th>
+                                                    <th>Sıradaki</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="tbl_takip">
+                                                <tr><td colspan="3" class="text-center text-muted py-3">Yükleniyor...</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-lg-6" id="kart_onay">
+                            <div class="card dashboard-card h-100">
+                                <div class="card-header">
+                                    <h3 class="card-title mb-0"><i class="bi bi-robot me-2"></i>Onay Kuyruğu</h3>
+                                </div>
+                                <div class="card-body p-0">
+                                    <div class="table-responsive">
+                                        <table class="table table-hover table-dashboard mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th>No</th>
+                                                    <th>Konu</th>
+                                                    <th>Durum</th>
+                                                    <th>Son İşlem</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="tbl_onay">
+                                                <tr><td colspan="4" class="text-center text-muted py-3">Yükleniyor...</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endif; ?>
 
                     <!-- Tablolar -->
                     <div class="row mb-4">
@@ -343,6 +794,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                     </div>
 
+                    <?php if ($isAdmin): ?>
+                    <!-- Cron sonuçları (bugün) -->
+                    <div class="row mb-4" id="kart_cron">
+                        <div class="col-12">
+                            <div class="card dashboard-card">
+                                <div class="card-header d-flex justify-content-between align-items-center">
+                                    <h3 class="card-title mb-0"><i class="bi bi-gear-wide-connected me-2"></i>Cron Sonuçları (Bugün)</h3>
+                                    <a href="/admin/cron-yonetimi" class="btn btn-outline-secondary btn-sm"><i class="bi bi-box-arrow-up-right me-1"></i>Cron Yönetimi</a>
+                                </div>
+                                <div class="card-body p-0">
+                                    <div class="table-responsive">
+                                        <table class="table table-hover table-dashboard mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th>Görev</th>
+                                                    <th class="text-end">Çalışma</th>
+                                                    <th class="text-end">Hata</th>
+                                                    <th class="text-end">Çalışan</th>
+                                                    <th>Son Çalışma</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody id="tbl_cron">
+                                                <tr><td colspan="5" class="text-center text-muted py-3">Yükleniyor...</td></tr>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <div id="cron_ai_hata"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endif; ?>
+
                 </div>
             </div>
         </main>
@@ -363,56 +847,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     const REFRESH_SURE = 60; // saniye
-    let kalanSure = REFRESH_SURE;
-    let refreshTimer;
 
     function tumunuYukle() {
-        $('#refresh-badge').addClass('text-bg-info').removeClass('text-bg-secondary text-bg-warning');
-        var tamamlandi = 0;
-        function kontrol() {
-            tamamlandi++;
-            if (tamamlandi >= 3) {
-                $('#refresh-badge').removeClass('text-bg-info');
-                guncelGeriSayim();
-            }
-        }
-        loadDashboardStats(kontrol);
-        loadSonTicketlar(kontrol);
-        loadBekleyenTicketlar(kontrol);
-    }
-
-    function geriSayimBaslat() {
-        clearInterval(refreshTimer);
-        kalanSure = REFRESH_SURE;
-        guncelGeriSayim();
-        refreshTimer = setInterval(function() {
-            kalanSure--;
-            guncelGeriSayim();
-            if (kalanSure <= 0) {
-                kalanSure = REFRESH_SURE;
-                tumunuYukle();
-            }
-        }, 1000);
-    }
-
-    function guncelGeriSayim() {
-        $('#refresh-badge').text(kalanSure + 's');
-        if (kalanSure <= 10) {
-            $('#refresh-badge').removeClass('text-bg-secondary text-bg-info').addClass('text-bg-warning');
-        } else {
-            $('#refresh-badge').removeClass('text-bg-warning text-bg-info').addClass('text-bg-secondary');
-        }
+        loadDashboardStats();
+        loadSonTicketlar();
+        loadBekleyenTicketlar();
+        if (typeof kisiselYukle === 'function') kisiselYukle();
     }
 
     $(document).ready(function() {
         tumunuYukle();
-        geriSayimBaslat();
-
-        // Manuel yenile butonu
-        $('#btn-manual-refresh').on('click', function() {
-            tumunuYukle();
-            geriSayimBaslat();
-        });
+        setInterval(tumunuYukle, REFRESH_SURE * 1000);
     });
 
     function loadDashboardStats(callback) {
@@ -423,8 +868,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#ib_bana_atanan').text(d.bana_atanan ?? '-');
                 $('#ib_bugun').text(d.bugun_acilan ?? '-');
                 $('#ib_acil').text(d.acil_ticket ?? '-');
-                $('#mini_toplam').text(d.toplam_ticket ?? '-');
-                $('#mini_kapatilan').text(d.kapatilan_hafta ?? '-');
             }
             if (typeof callback === 'function') callback();
         }, 'json').fail(function(xhr) {
@@ -559,5 +1002,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         });
     }
     </script>
+    <?php if ($isAdmin): ?>
+    <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js" crossorigin="anonymous"></script>
+    <script src="/admin/assets/js/dashboard.js?v=<?= @filemtime(__DIR__ . '/../assets/js/dashboard.js') ?>"></script>
+    <?php endif; ?>
 </body>
 </html>

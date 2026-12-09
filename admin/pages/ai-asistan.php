@@ -48,22 +48,80 @@ $siteAyarlari = $db->fetchOne("SELECT TOP 1 site_ayarlari_site_title FROM dbo.ta
 $siteTitle    = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Portal';
 
 /**
- * Ticket'ın aktif AI oturumu (durum tanımıyla birlikte)
+ * Aktif AI oturumu (durum tanımıyla birlikte): ticket'ın oturumu veya ticket'sız sohbet (oturum id ile)
  */
-function aiAktifOturum(Database $db, int $ticketId): ?array
+function aiAktifOturum(Database $db, int $ticketId, int $oturumId = 0): ?array
 {
     return $db->fetchOne(
         "SELECT o.Ticket_AI_Oturumlari_id AS id, o.Ticket_AI_Oturumlari_proje_dizin AS proje_dizin,
                 o.Ticket_AI_Oturumlari_toplam_token AS token, o.Ticket_AI_Oturumlari_toplam_maliyet AS maliyet,
                 o.Ticket_AI_Oturumlari_son_hata AS son_hata,
                 CONVERT(VARCHAR(16), o.Ticket_AI_Oturumlari_son_islem, 120) AS son_islem,
+                CONVERT(VARCHAR(16), o.OlusturmaTarihi, 120) AS acilis,
+                kay.Ticket_Kaynak_ad AS kaynak_ad,
                 d.Tanim_AI_Durumlari_kod AS durum_kod, d.Tanim_AI_Durumlari_ad AS durum_ad,
                 d.Tanim_AI_Durumlari_renk AS durum_renk, d.Tanim_AI_Durumlari_ikon AS durum_ikon
          FROM dbo.Ticket_AI_Oturumlari o
          INNER JOIN dbo.Tanim_AI_Durumlari d ON d.Tanim_AI_Durumlari_id = o.Ticket_AI_Oturumlari_durum_id
-         WHERE o.Ticket_AI_Oturumlari_ticket_id = ? AND o.Durum = 1",
-        [$ticketId]
+         LEFT JOIN dbo.Ticket_Kaynak kay ON kay.Ticket_Kaynak_id = o.Ticket_AI_Oturumlari_kaynak_id
+         WHERE " . ($ticketId > 0
+            ? 'o.Ticket_AI_Oturumlari_ticket_id = ?'
+            : 'o.Ticket_AI_Oturumlari_id = ? AND o.Ticket_AI_Oturumlari_ticket_id IS NULL') . " AND o.Durum = 1",
+        [$ticketId > 0 ? $ticketId : $oturumId]
     ) ?: null;
+}
+
+/**
+ * whatsapp-ajan.php yanit komutunu çalıştırır (önizleme veya gönderim). Rapor dizisini döner.
+ * Metin temp/ai-taslak/ altına yazılır (CLI open_basedir proje ağacıyla sınırlı), iş bitince silinir.
+ */
+function aiWhatsappYanit(Database $db, string $hedef, string $mesaj, bool $onizleme): array
+{
+    $dizin = realpath(__DIR__ . '/../..') . '/temp/ai-taslak';
+    if (!is_dir($dizin) && !mkdir($dizin, 0755, true) && !is_dir($dizin)) {
+        throw new Exception('Taslak klasörü oluşturulamadı.');
+    }
+    $dosya = $dizin . '/wa-' . bin2hex(random_bytes(6)) . '.txt';
+    file_put_contents($dosya, $mesaj);
+
+    try {
+        $arg = ['yanit', $hedef, '--mesaj-dosya=' . $dosya];
+        if ($onizleme) $arg[] = '--onizleme';
+        [$cikti, $hata] = aiCliCalistir($db, 'whatsapp-ajan.php', $arg);
+    } finally {
+        @unlink($dosya);
+    }
+
+    $json = json_decode($cikti, true);
+    if (!is_array($json)) throw new Exception(trim($hata ?: $cikti) ?: 'whatsapp-ajan hata verdi.');
+    if (!empty($json['hata'])) throw new Exception($json['hata']);
+    return $json;
+}
+
+/**
+ * admin/cron altındaki bir CLI betiğini çalıştırır, [stdout, stderr] döner.
+ */
+function aiCliCalistir(Database $db, string $betik, array $argumanlar): array
+{
+    $ayar = $db->fetchOne("SELECT Ticket_AI_Ayarlari_deger AS d FROM dbo.Ticket_AI_Ayarlari WHERE Ticket_AI_Ayarlari_anahtar = 'php_cli_yolu' AND Durum = 1");
+    $php  = ($ayar['d'] ?? '') ?: 'C:\\Program Files (x86)\\Plesk\\Additional\\PleskPHP83\\php.exe';
+
+    $surec = proc_open(
+        array_merge([$php, __DIR__ . '/../cron/' . $betik], $argumanlar),
+        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $pipes,
+        realpath(__DIR__ . '/../..')
+    );
+    if (!is_resource($surec)) {
+        throw new Exception($betik . ' başlatılamadı.');
+    }
+    $cikti = stream_get_contents($pipes[1]);
+    $hata  = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($surec);
+
+    return [(string)$cikti, (string)$hata];
 }
 
 /**
@@ -72,23 +130,7 @@ function aiAktifOturum(Database $db, int $ticketId): ?array
  */
 function aiTicketAjan(Database $db, array $argumanlar): array
 {
-    $ayar = $db->fetchOne("SELECT Ticket_AI_Ayarlari_deger AS d FROM dbo.Ticket_AI_Ayarlari WHERE Ticket_AI_Ayarlari_anahtar = 'php_cli_yolu' AND Durum = 1");
-    $php  = ($ayar['d'] ?? '') ?: 'C:\\Program Files (x86)\\Plesk\\Additional\\PleskPHP83\\php.exe';
-
-    $surec = proc_open(
-        array_merge([$php, __DIR__ . '/../cron/ticket-ajan.php'], $argumanlar),
-        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-        $pipes,
-        realpath(__DIR__ . '/../..')
-    );
-    if (!is_resource($surec)) {
-        throw new Exception('ticket-ajan başlatılamadı.');
-    }
-    $cikti = stream_get_contents($pipes[1]);
-    $hata  = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    proc_close($surec);
+    [$cikti, $hata] = aiCliCalistir($db, 'ticket-ajan.php', $argumanlar);
 
     $json = json_decode((string)$cikti, true);
     if (is_array($json) && !empty($json['success'])) {
@@ -147,11 +189,11 @@ function aiTaslakHazirla(int $ticketId, array $post): array
 }
 
 /**
- * Sohbete eklenen görselleri ticket ekleriyle aynı klasöre (assets/uploads/tickets/<ticket>/, ai- önekiyle)
- * kaydeder, mutlak yolları döner.
+ * Sohbete eklenen görselleri kaydeder (ai- önekiyle), mutlak yolları döner. Klasör: ticket'ta ticket ekleriyle
+ * aynı yer (assets/uploads/tickets/<ticket>/), ticket'sız sohbette assets/uploads/ai-sohbet/<oturum>/.
  * Sınırlar Ticket_AI_Ayarlari'ndan okunur (gorsel_azami_adet, gorsel_azami_mb).
  */
-function aiGorselKaydet(Database $db, int $ticketId, array $dosyalar): array
+function aiGorselKaydet(Database $db, string $goreli, array $dosyalar): array
 {
     $ayar = function (string $anahtar, int $varsayilan) use ($db): int {
         $s = $db->fetchOne("SELECT Ticket_AI_Ayarlari_deger AS d FROM dbo.Ticket_AI_Ayarlari WHERE Ticket_AI_Ayarlari_anahtar = ? AND Durum = 1", [$anahtar]);
@@ -165,7 +207,6 @@ function aiGorselKaydet(Database $db, int $ticketId, array $dosyalar): array
     if (count($adlar) > $azamiAdet) throw new Exception("En fazla {$azamiAdet} görsel eklenebilir.");
 
     $kok   = str_replace('\\', '/', realpath(__DIR__ . '/../..'));
-    $goreli = 'assets/uploads/tickets/' . $ticketId;   // ticket-detay.php ekleriyle aynı yer
     $dizin = $kok . '/' . $goreli;
     if (!is_dir($dizin) && !mkdir($dizin, 0755, true) && !is_dir($dizin)) {
         throw new Exception('Görsel klasörü oluşturulamadı.');
@@ -211,6 +252,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         $action   = $_POST['action'] ?? '';
         $ticketId = (int)($_POST['ticket_id'] ?? 0);
+        $oturumId = (int)($_POST['oturum_id'] ?? 0);   // ticket'sız sohbet
 
         switch ($action) {
             // -----------------------------------------------------------------
@@ -244,9 +286,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Sohbet: oturum durumu + son_id'den sonraki mesajlar (polling)
             // -----------------------------------------------------------------
             case 'sohbet':
-                if ($ticketId <= 0) throw new Exception('Geçersiz ticket.');
+                if ($ticketId <= 0 && $oturumId <= 0) throw new Exception('Geçersiz sohbet.');
                 $sonId  = (int)($_POST['son_id'] ?? 0);
-                $oturum = aiAktifOturum($db, $ticketId);
+                $oturum = aiAktifOturum($db, $ticketId, $oturumId);
 
                 $mesajlar = [];
                 if ($oturum) {
@@ -296,10 +338,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // (sayfa open_basedir nedeniyle proje dosyalarına erişemez)
             // -----------------------------------------------------------------
             case 'geri_al':
-                if ($ticketId <= 0) throw new Exception('Geçersiz ticket.');
+                if ($ticketId <= 0 && $oturumId <= 0) throw new Exception('Geçersiz sohbet.');
                 $degisiklikId = (int)($_POST['degisiklik_id'] ?? 0);
 
-                $oturum = aiAktifOturum($db, $ticketId);
+                $oturum = aiAktifOturum($db, $ticketId, $oturumId);
                 if (!$oturum) throw new Exception('Aktif AI oturumu yok.');
                 if (in_array($oturum['durum_kod'], ['kuyrukta', 'calisiyor'], true)) {
                     throw new Exception('Asistan çalışırken geri alınamaz; işlemin bitmesini bekleyin.');
@@ -464,19 +506,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Mesaj gönder: kuyruğa eklenir, çalıştırıcı --resume ile işler
             // -----------------------------------------------------------------
             case 'mesaj_gonder':
-                if ($ticketId <= 0) throw new Exception('Geçersiz ticket.');
+                if ($ticketId <= 0 && $oturumId <= 0) throw new Exception('Geçersiz sohbet.');
                 $mesaj = trim((string)($_POST['mesaj'] ?? ''));
                 $gorselVar = !empty($_FILES['gorseller']['name'][0]);
                 if ($mesaj === '' && !$gorselVar) throw new Exception('Mesaj boş olamaz.');
                 if (mb_strlen($mesaj) > 20000) throw new Exception('Mesaj çok uzun (en fazla 20.000 karakter).');
 
-                $oturum = aiAktifOturum($db, $ticketId);
-                if (!$oturum) throw new Exception('Bu ticket için AI oturumu yok. Önce analizi başlatın.');
-                if ($oturum['durum_kod'] === 'kuyrukta') throw new Exception('İlk analiz henüz başlamadı, lütfen bekleyin.');
+                $oturum = aiAktifOturum($db, $ticketId, $oturumId);
+                if (!$oturum) throw new Exception($ticketId > 0 ? 'Bu ticket için AI oturumu yok. Önce analizi başlatın.' : 'Sohbet bulunamadı.');
+                if ($oturum['durum_kod'] === 'kuyrukta') throw new Exception('İlk mesaj henüz işlenmedi, lütfen bekleyin.');
 
                 // Görseller: proje içine kaydedilir, mutlak yolu mesaja eklenir; ajan Read aracıyla açar
                 if ($gorselVar) {
-                    $yollar = aiGorselKaydet($db, $ticketId, $_FILES['gorseller']);
+                    $yollar = aiGorselKaydet($db, $ticketId > 0
+                        ? 'assets/uploads/tickets/' . $ticketId          // ticket-detay.php ekleriyle aynı yer
+                        : 'assets/uploads/ai-sohbet/' . $oturum['id'], $_FILES['gorseller']);
                     $mesaj = ($mesaj !== '' ? $mesaj : 'Ekteki görsel(ler)i incele.')
                            . "\n\n[Ekli görseller]\n" . implode("\n", array_map(fn($y) => '- ' . $y, $yollar));
                 }
@@ -525,6 +569,101 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'message' => 'Analiz kuyruğa alındı.'], JSON_UNESCAPED_UNICODE);
                 exit;
 
+            // -----------------------------------------------------------------
+            // Ticket'sız sohbet başlat: oturum + ilk mesaj kuyruğa (çalıştırıcı ilk mesajla başlar)
+            // -----------------------------------------------------------------
+            case 'sohbet_baslat':
+                $kaynakId  = (int)($_POST['kaynak_id'] ?? 0);
+                $mesaj     = trim((string)($_POST['mesaj'] ?? ''));
+                $gorselVar = !empty($_FILES['gorseller']['name'][0]);
+                if ($mesaj === '' && !$gorselVar) throw new Exception('Mesaj boş olamaz.');
+                if (mb_strlen($mesaj) > 20000) throw new Exception('Mesaj çok uzun (en fazla 20.000 karakter).');
+                if ($kaynakId > 0 && !$db->fetchOne("SELECT Ticket_Kaynak_id FROM dbo.Ticket_Kaynak WHERE Ticket_Kaynak_id = ? AND Durum = 1", [$kaynakId])) {
+                    throw new Exception('Proje bulunamadı.');
+                }
+
+                $kuyrukta = aiDurumIdGetir($db, 'kuyrukta');
+                $yeniId = (int)$db->insert('dbo.Ticket_AI_Oturumlari', [
+                    'Ticket_AI_Oturumlari_kaynak_id' => $kaynakId > 0 ? $kaynakId : null,
+                    'Ticket_AI_Oturumlari_durum_id'  => $kuyrukta,
+                    'OlusturanKullanici'             => $user['kullanici_id'],
+                    'OlusturmaTarihi'                => date('Y-m-d H:i:s'),
+                    'Durum'                          => 1,
+                ]);
+                if ($yeniId <= 0) throw new Exception('Sohbet oluşturulamadı.');
+
+                try {
+                    if ($gorselVar) {
+                        $yollar = aiGorselKaydet($db, 'assets/uploads/ai-sohbet/' . $yeniId, $_FILES['gorseller']);
+                        $mesaj = ($mesaj !== '' ? $mesaj : 'Ekteki görsel(ler)i incele.')
+                               . "\n\n[Ekli görseller]\n" . implode("\n", array_map(fn($y) => '- ' . $y, $yollar));
+                    }
+                    $db->insert('dbo.Ticket_AI_Mesajlar', [
+                        'Ticket_AI_Mesajlar_oturum_id' => $yeniId,
+                        'Ticket_AI_Mesajlar_rol'       => 'kullanici',
+                        'Ticket_AI_Mesajlar_icerik'    => $mesaj,
+                        'Ticket_AI_Mesajlar_durum_id'  => $kuyrukta,
+                        'OlusturanKullanici'           => $user['kullanici_id'],
+                        'OlusturmaTarihi'              => date('Y-m-d H:i:s'),
+                        'Durum'                        => 1,
+                    ]);
+                } catch (Throwable $e) {
+                    // Yarım kalan sohbet listede görünmesin
+                    $db->update('dbo.Ticket_AI_Oturumlari', ['Durum' => 0, 'GuncellemeTarihi' => date('Y-m-d H:i:s')], ['Ticket_AI_Oturumlari_id' => $yeniId]);
+                    throw $e;
+                }
+
+                echo json_encode(['success' => true, 'data' => ['oturum_id' => $yeniId], 'message' => 'Sohbet başlatıldı.'], JSON_UNESCAPED_UNICODE);
+                exit;
+
+            // -----------------------------------------------------------------
+            // WhatsApp yanıtı: önizleme (hiçbir şey gönderilmez) → aynı içerikle gönderim
+            // -----------------------------------------------------------------
+            case 'wa_onizle':
+            case 'wa_gonder':
+                $oturum = aiAktifOturum($db, $ticketId, $oturumId);
+                if (!$oturum) throw new Exception('Sohbet bulunamadı.');
+                $hedef = trim((string)($_POST['hedef'] ?? ''));
+                $mesaj = trim(str_replace("\r\n", "\n", (string)($_POST['mesaj'] ?? '')));
+                if ($hedef === '' || $mesaj === '') throw new Exception('Alıcı ve mesaj boş olamaz.');
+                if (mb_strlen($hedef) > 100) throw new Exception('Geçersiz alıcı.');
+                if (mb_strlen($mesaj) > 10000) throw new Exception('Mesaj çok uzun (en fazla 10.000 karakter).');
+
+                $imza = hash('sha256', json_encode([(int)$oturum['id'], $hedef, $mesaj], JSON_UNESCAPED_UNICODE));
+
+                if ($action === 'wa_onizle') {
+                    $rapor = aiWhatsappYanit($db, $hedef, $mesaj, true);
+                    $_SESSION['ai_wa_imza'][$oturum['id']] = $imza;
+                    echo json_encode(['success' => true, 'data' => $rapor], JSON_UNESCAPED_UNICODE);
+                    exit;
+                }
+
+                $onizlenen = $_SESSION['ai_wa_imza'][$oturum['id']] ?? null;
+                if (!$onizlenen || !hash_equals($onizlenen, $imza)) {
+                    throw new Exception('Metin veya alıcı önizlemeden sonra değişti. Lütfen yeniden önizleyin.');
+                }
+                if (in_array($imza, $_SESSION['ai_wa_gonderilen'] ?? [], true)) {
+                    throw new Exception('Bu mesaj zaten gönderildi.');
+                }
+
+                $rapor = aiWhatsappYanit($db, $hedef, $mesaj, false);
+                unset($_SESSION['ai_wa_imza'][$oturum['id']]);
+                if (empty($rapor['basarili'])) throw new Exception('WhatsApp gönderilemedi: ' . ($rapor['sonuc'] ?? '-'));
+                $_SESSION['ai_wa_gonderilen'][] = $imza;
+
+                $alici = ($rapor['tip'] ?? '') === 'grup' ? 'grup "' . ($rapor['grup_ad'] ?? '') . '"' : ($rapor['numara'] ?? $hedef);
+                $db->insert('dbo.Ticket_AI_Mesajlar', [
+                    'Ticket_AI_Mesajlar_oturum_id' => $oturum['id'],
+                    'Ticket_AI_Mesajlar_rol'       => 'sistem',
+                    'Ticket_AI_Mesajlar_icerik'    => 'WhatsApp gönderildi → ' . $alici . ' · gönderen: ' . ($user['name'] ?? '-'),
+                    'OlusturanKullanici'           => $user['kullanici_id'],
+                    'OlusturmaTarihi'              => date('Y-m-d H:i:s'),
+                    'Durum'                        => 1,
+                ]);
+
+                echo json_encode(['success' => true, 'data' => $rapor, 'message' => 'WhatsApp mesajı gönderildi.'], JSON_UNESCAPED_UNICODE);
+                exit;
+
             default:
                 throw new Exception('Geçersiz işlem.');
         }
@@ -563,6 +702,36 @@ $ilkMesaj = $ticket ? $db->fetchOne(
      ORDER BY OlusturmaTarihi, Ticket_Mesajlar_id",
     [$ticketId]
 ) : null;
+
+// Ticket'sız sohbet (?oturum=NN)
+$sohbetId = $ticket ? 0 : (int)($_GET['oturum'] ?? 0);
+$sohbet   = $sohbetId > 0 ? aiAktifOturum($db, 0, $sohbetId) : null;
+$sohbetIlkMesaj = $sohbet ? $db->fetchOne(
+    "SELECT TOP 1 Ticket_AI_Mesajlar_icerik AS mesaj FROM dbo.Ticket_AI_Mesajlar
+     WHERE Ticket_AI_Mesajlar_oturum_id = ? AND Ticket_AI_Mesajlar_rol = 'kullanici' AND Durum = 1
+     ORDER BY Ticket_AI_Mesajlar_id",
+    [$sohbet['id']]
+) : null;
+
+// Başlangıç ekranı: yeni sohbet formu + son ticket'sız sohbetler
+$baslangic = !$ticket && !$sohbet;
+$kaynakSecenekleri = $baslangic ? $db->fetchAll(
+    "SELECT Ticket_Kaynak_id AS id, Ticket_Kaynak_ad AS ad FROM dbo.Ticket_Kaynak WHERE Durum = 1 ORDER BY Ticket_Kaynak_ad"
+) : [];
+$sonSohbetler = $baslangic ? $db->fetchAll(
+    "SELECT TOP 20 o.Ticket_AI_Oturumlari_id AS id, kay.Ticket_Kaynak_ad AS kaynak_ad,
+            CONVERT(VARCHAR(16), o.OlusturmaTarihi, 120) AS acilis,
+            CONVERT(VARCHAR(16), o.Ticket_AI_Oturumlari_son_islem, 120) AS son_islem,
+            d.Tanim_AI_Durumlari_ad AS durum_ad, d.Tanim_AI_Durumlari_renk AS durum_renk, ilk.icerik
+     FROM dbo.Ticket_AI_Oturumlari o
+     INNER JOIN dbo.Tanim_AI_Durumlari d ON d.Tanim_AI_Durumlari_id = o.Ticket_AI_Oturumlari_durum_id
+     LEFT JOIN dbo.Ticket_Kaynak kay ON kay.Ticket_Kaynak_id = o.Ticket_AI_Oturumlari_kaynak_id
+     OUTER APPLY (SELECT TOP 1 LEFT(m.Ticket_AI_Mesajlar_icerik, 160) AS icerik FROM dbo.Ticket_AI_Mesajlar m
+                  WHERE m.Ticket_AI_Mesajlar_oturum_id = o.Ticket_AI_Oturumlari_id AND m.Ticket_AI_Mesajlar_rol = 'kullanici' AND m.Durum = 1
+                  ORDER BY m.Ticket_AI_Mesajlar_id) ilk
+     WHERE o.Ticket_AI_Oturumlari_ticket_id IS NULL AND o.Durum = 1
+     ORDER BY o.Ticket_AI_Oturumlari_id DESC"
+) : [];
 
 $hizliKomutlar = ['onay', 'işlem yok', 'sadece analiz'];
 
@@ -646,7 +815,7 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
         .gorsel-kutu .btn-gorsel-sil { position: absolute; top: 2px; right: 2px; padding: 0 .3rem; line-height: 1.2; font-size: .7rem; }
         .ai-kullanici .ai-gorseller { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; white-space: normal; }
         .ai-kullanici .ai-gorseller img { max-width: 160px; max-height: 120px; border-radius: 6px; border: 1px solid #cfe2ff; cursor: zoom-in; }
-        #formMesaj.surukle textarea { border: 2px dashed #0d6efd; background: #f0f7ff; }
+        #formMesaj.surukle textarea, #formYeniSohbet.surukle textarea { border: 2px dashed #0d6efd; background: #f0f7ff; }
         .yaziyor::after { content: '…'; animation: yanip 1s infinite; }
         @keyframes yanip { 50% { opacity: 0; } }
     </style>
@@ -665,12 +834,18 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                         <h3 class="mb-0"><i class="bi bi-robot me-2"></i><?= htmlspecialchars($pageTitle) ?></h3>
                         <?php if ($ticket): ?>
                         <small class="text-muted">#<?= (int)$ticket['Tickets_id'] ?> · <?= htmlspecialchars($ticket['Tickets_konu']) ?></small>
+                        <?php elseif ($sohbet): ?>
+                        <small class="text-muted">Sohbet #<?= (int)$sohbet['id'] ?> · <?= htmlspecialchars($sohbet['kaynak_ad'] ?? 'Proje seçilmedi') ?></small>
                         <?php endif; ?>
                     </div>
                     <div class="col-sm-6 d-flex flex-column align-items-end gap-1">
                         <?php if ($ticket): ?>
                         <a href="/admin/ticket-detay?id=<?= (int)$ticket['Tickets_id'] ?>" class="btn btn-secondary btn-sm">
                             <i class="bi bi-arrow-left me-1"></i> Ticket'a Dön
+                        </a>
+                        <?php elseif ($sohbet): ?>
+                        <a href="/admin/ai-asistan" class="btn btn-secondary btn-sm">
+                            <i class="bi bi-plus-circle me-1"></i> Yeni Sohbet
                         </a>
                         <?php endif; ?>
                         <ol class="breadcrumb mb-0">
@@ -726,15 +901,82 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                     </div>
                 </div>
 
-                <?php if (!$ticket): ?>
-                <div class="alert alert-info">
-                    <i class="bi bi-info-circle me-1"></i>
-                    Bir ticket seçin: <code>/admin/ai-asistan?id=NN</code> veya ticket detay sayfasındaki <b>AI Asistan</b> butonu.
+                <?php if ($baslangic): ?>
+                <div class="row">
+                    <!-- Yeni ticket'sız sohbet -->
+                    <div class="col-12 col-lg-7">
+                        <div class="card card-outline card-primary mb-3">
+                            <div class="card-header"><h3 class="card-title"><i class="bi bi-chat-square-dots me-1"></i> Yeni Sohbet <small class="text-muted">(talep açmadan)</small></h3></div>
+                            <form id="formYeniSohbet" class="card-body">
+                                <div class="mb-3">
+                                    <label class="form-label" for="selKaynak">Proje</label>
+                                    <select class="form-select" id="selKaynak">
+                                        <option value="0">Proje seçilmedi (salt okuma)</option>
+                                        <?php foreach ($kaynakSecenekleri as $k): ?>
+                                        <option value="<?= (int)$k['id'] ?>"><?= htmlspecialchars($k['ad']) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                    <div class="form-text">Dosya düzenleme yalnız proje seçildiğinde açılır.</div>
+                                </div>
+                                <div class="mb-2">
+                                    <label class="form-label" for="txtMesaj">İstek</label>
+                                    <textarea class="form-control" id="txtMesaj" rows="6" placeholder="Ör: 905xx… numarasının son mesajına bak, ne istiyor? · &quot;Digiturk Teknik&quot; grubundaki isteği yap, gruba yanıt taslağı hazırla. (Ctrl+Enter ile gönder, Ctrl+V ile görsel yapıştır)"></textarea>
+                                </div>
+                                <div class="d-flex flex-wrap gap-2 mb-2 d-none" id="gorselOnizleme"></div>
+                                <input type="file" id="fileGorsel" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+                                <div class="d-flex gap-2">
+                                    <button type="button" class="btn btn-outline-secondary" id="btnGorsel" title="Görsel ekle"><i class="bi bi-paperclip"></i></button>
+                                    <button type="submit" class="btn btn-primary ms-auto" id="btnGonder"><i class="bi bi-send me-1"></i> Başlat</button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                    <!-- Son ticket'sız sohbetler -->
+                    <div class="col-12 col-lg-5">
+                        <div class="card card-outline card-secondary mb-3">
+                            <div class="card-header"><h3 class="card-title"><i class="bi bi-clock-history me-1"></i> Son Sohbetler</h3></div>
+                            <div class="list-group list-group-flush">
+                                <?php foreach ($sonSohbetler as $s): ?>
+                                <a href="/admin/ai-asistan?oturum=<?= (int)$s['id'] ?>" class="list-group-item list-group-item-action">
+                                    <div class="d-flex align-items-center gap-2 small">
+                                        <span class="badge text-bg-<?= htmlspecialchars($s['durum_renk'] ?: 'secondary') ?>"><?= htmlspecialchars($s['durum_ad']) ?></span>
+                                        <span class="fw-semibold"><?= htmlspecialchars($s['kaynak_ad'] ?? 'Proje seçilmedi') ?></span>
+                                        <span class="ms-auto text-muted"><?= htmlspecialchars($s['son_islem'] ?: $s['acilis']) ?></span>
+                                    </div>
+                                    <div class="small text-muted text-truncate"><?= htmlspecialchars(preg_replace('/\s+/', ' ', (string)$s['icerik'])) ?></div>
+                                </a>
+                                <?php endforeach; ?>
+                                <?php if (!$sonSohbetler): ?>
+                                <div class="list-group-item text-muted small">Henüz sohbet yok.</div>
+                                <?php endif; ?>
+                            </div>
+                            <div class="card-footer small text-muted">
+                                Ticket için: ticket detay sayfasındaki <b>AI Asistan</b> butonu.
+                            </div>
+                        </div>
+                    </div>
                 </div>
                 <?php else: ?>
                 <div class="row">
-                    <!-- Sol: Ticket bilgisi -->
                     <div class="col-12 col-lg-4">
+                        <?php if ($sohbet): ?>
+                        <!-- Sol: Ticket'sız sohbet bilgisi -->
+                        <div class="card card-outline card-secondary mb-3">
+                            <div class="card-header"><h3 class="card-title"><i class="bi bi-chat-square-dots me-1"></i> Sohbet</h3></div>
+                            <div class="card-body panel-bilgi">
+                                <div class="row g-2 mb-2">
+                                    <div class="col-6"><label>Sohbet No</label><div class="deger">#<?= (int)$sohbet['id'] ?></div></div>
+                                    <div class="col-6"><label>Açılış</label><div class="deger"><?= htmlspecialchars($sohbet['acilis'] ?? '-') ?></div></div>
+                                    <div class="col-12"><label>Proje</label><div class="deger"><?= htmlspecialchars($sohbet['kaynak_ad'] ?? 'Seçilmedi (salt okuma)') ?></div></div>
+                                </div>
+                                <?php if ($sohbetIlkMesaj): ?>
+                                <label>İlk istek</label>
+                                <div class="ilk-mesaj border rounded p-2 bg-light"><?= htmlspecialchars($sohbetIlkMesaj['mesaj']) ?></div>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                        <?php else: ?>
+                        <!-- Sol: Ticket bilgisi -->
                         <div class="card card-outline card-secondary mb-3">
                             <div class="card-header"><h3 class="card-title"><i class="bi bi-ticket-detailed me-1"></i> Ticket</h3></div>
                             <div class="card-body panel-bilgi">
@@ -753,6 +995,7 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                                 <?php endif; ?>
                             </div>
                         </div>
+                        <?php endif; ?>
 
                         <div class="card card-outline card-primary mb-3">
                             <div class="card-header"><h3 class="card-title"><i class="bi bi-cpu me-1"></i> AI Oturumu</h3></div>
@@ -765,9 +1008,11 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                                     <div class="col-12"><label>Son işlem</label><div class="deger" id="otSonIslem">-</div></div>
                                 </div>
                                 <div class="alert alert-danger small mt-2 mb-0 d-none" id="otHata"></div>
+                                <?php if ($ticket): ?>
                                 <button type="button" class="btn btn-outline-primary btn-sm w-100 mt-3" id="btnAnaliz">
                                     <i class="bi bi-play-circle me-1"></i> <span>Analizi Başlat</span>
                                 </button>
+                                <?php endif; ?>
                             </div>
                         </div>
                     </div>
@@ -782,7 +1027,7 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                             <div class="card-body p-3" id="sohbetAlani">
                                 <div class="text-center text-muted py-5" id="sohbetBos">
                                     <i class="bi bi-robot fs-1 d-block mb-2"></i>
-                                    Bu ticket için henüz analiz yok.
+                                    <?= $ticket ? 'Bu ticket için henüz analiz yok.' : 'Mesajlar yükleniyor…' ?>
                                 </div>
                             </div>
                             <div class="card-footer">
@@ -821,7 +1066,13 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
 
 <script>
 const TICKET_ID = <?= $ticket ? (int)$ticket['Tickets_id'] : 0 ?>;
+const OTURUM_ID = <?= $sohbet ? (int)$sohbet['id'] : 0 ?>;   // ticket'sız sohbet
 const PAGE_PATH = window.location.pathname;
+
+// AJAX isteklerinde sohbetin kimliği: ticket veya ticket'sız oturum
+function sohbetKimlik() {
+    return TICKET_ID ? { ticket_id: TICKET_ID } : { oturum_id: OTURUM_ID };
+}
 const TASLAK_DURUMLAR    = <?= json_encode($taslakDurumlar, JSON_UNESCAPED_UNICODE) ?>;
 const TASLAK_PERSONELLER = <?= json_encode($taslakPersoneller, JSON_UNESCAPED_UNICODE) ?>;
 const ROZET_TANIMLARI = {
@@ -986,6 +1237,59 @@ function taslakOnizle($k) {
     });
 }
 
+// WhatsApp yanıt kartı: alıcı (numara / grup jid) + düzenlenebilir metin, Önizle → Gönder
+function waKarti(t) {
+    const no = ++taslakSayac;
+    const $k = $(`<div class="ai-taslak ai-wa">
+        <div class="fw-semibold small mb-2"><i class="bi bi-whatsapp me-1 text-success"></i>WhatsApp yanıt taslağı</div>
+        <label class="form-label small mb-1" for="waHedef${no}">Alıcı <span class="text-muted">(numara veya grup kimliği)</span></label>
+        <input type="text" class="form-control form-control-sm mb-2 wa-hedef" id="waHedef${no}">
+        <label class="form-label small mb-1" for="waMesaj${no}">Mesaj</label>
+        <textarea class="form-control mb-2 wa-mesaj" id="waMesaj${no}" rows="6"></textarea>
+        <div class="text-end"><button type="button" class="btn btn-success btn-sm btn-wa-onizle"><i class="bi bi-eye me-1"></i>Önizle ve Gönder</button></div>
+    </div>`);
+    $k.find('.wa-hedef').val(t.whatsapp_hedef || '');
+    $k.find('.wa-mesaj').val(t.whatsapp_yaniti || '');
+    return $k;
+}
+
+// Önizleme: çözülen alıcı (grup adı) + sunucunun göndereceği tam metin; onaylanırsa aynı içerik gönderilir
+function waOnizle($k) {
+    const veri = Object.assign({ hedef: $k.find('.wa-hedef').val(), mesaj: $k.find('.wa-mesaj').val() }, sohbetKimlik());
+    const $btn = $k.find('.btn-wa-onizle').prop('disabled', true);
+    postAjax(Object.assign({ action: 'wa_onizle' }, veri), function (res) {
+        $btn.prop('disabled', false);
+        if (!res.success) { Swal.fire('Önizleme hatası', res.message, 'error'); return; }
+        const r = res.data || {};
+        const alici = r.tip === 'grup'
+            ? `<div><b>Grup:</b> ${escHtml(r.grup_ad || '(adsız)')} <span class="text-muted">(${escHtml(r.jid)})</span></div>
+               <div class="alert alert-danger py-1 small mt-1 mb-1">Mesaj gruptaki herkese gidecek.</div>`
+            : `<div><b>Numara:</b> ${escHtml(r.numara)}</div>`;
+        const html = `<div class="swal-rapor">
+            <div class="alert alert-warning py-1 small mb-2">Henüz hiçbir şey gönderilmedi.</div>
+            ${alici}
+            <div><b>Kanal:</b> ${escHtml((r.kanal || {}).instance || '-')}</div>
+            <div class="mt-2"><b>Mesaj (tam metin, ${parseInt(r.karakter || 0, 10)} karakter):</b><pre>${escHtml(r.mesaj)}</pre></div>
+        </div>`;
+        Swal.fire({
+            title: 'WhatsApp önizleme', html: html, width: 760,
+            customClass: { htmlContainer: 'swal-rapor-govde' },
+            showCancelButton: true, confirmButtonText: '<i class="bi bi-send me-1"></i>Gönder', cancelButtonText: 'Vazgeç',
+            confirmButtonColor: '#198754', reverseButtons: true, focusCancel: true
+        }).then(function (s) {
+            if (!s.isConfirmed) return;
+            $btn.prop('disabled', true);
+            postAjax(Object.assign({ action: 'wa_gonder' }, veri), function (g) {
+                if (!g.success) { $btn.prop('disabled', false); Swal.fire('Gönderilemedi', g.message, 'error'); return; }
+                $k.addClass('gonderildi').find('input, textarea').prop('disabled', true);
+                $btn.html('<i class="bi bi-check2 me-1"></i>Gönderildi');
+                toast('success', g.message);
+                sohbetYukle(false);
+            });
+        });
+    });
+}
+
 // Araç girdisinden tek satırlık özet (dosya yolu, desen veya komut)
 function aracOzet(arac, icerik) {
     let g = {};
@@ -1022,13 +1326,13 @@ function mesajEkle(m) {
     if (m.rol === 'kullanici') {
         const bekliyor = ['kuyrukta', 'calisiyor'].includes(m.durum_kod)
             ? ' <i class="bi bi-clock-history" title="İşleniyor"></i>' : '';
-        // "[Ekli görseller]" bloğu küçük resim olarak gösterilir (assets/uploads/tickets/<ticket>/<dosya>)
+        // "[Ekli görseller]" bloğu küçük resim olarak gösterilir (assets/uploads/tickets|ai-sohbet/<id>/<dosya>)
         let metin = String(m.icerik || ''), resimler = '';
         const blok = metin.match(/\n*\[Ekli görseller\]\n((?:- .+(?:\n|$))+)$/);
         if (blok) {
             metin = metin.slice(0, blok.index);
             resimler = '<div class="ai-gorseller">' + blok[1].split('\n').map(function (s) {
-                const p = s.match(/assets\/uploads\/tickets\/\d+\/[\w-]+\.(?:png|jpg|gif|webp)$/);
+                const p = s.match(/assets\/uploads\/(?:tickets|ai-sohbet)\/\d+\/[\w-]+\.(?:png|jpg|gif|webp)$/);
                 if (!p) return '';
                 const url = '/' + p[0];
                 return `<a href="${escHtml(url)}" target="_blank"><img src="${escHtml(url)}" alt="görsel"></a>`;
@@ -1044,6 +1348,11 @@ function mesajEkle(m) {
         const $b = $(`<div class="ai-balon ai-asistan"><div class="ai-meta"><i class="bi bi-robot me-1"></i>AI Asistan · ${tarih}</div>${markdownHtml(a.metin)}</div>`);
         $b.find('[data-taslak-yer]').each(function () {
             const t = a.taslaklar[parseInt($(this).attr('data-taslak-yer'), 10)];
+            if (t.whatsapp_yaniti !== undefined) { $(this).replaceWith(waKarti(t)); return; }
+            if (!TICKET_ID) {   // ticket'sız sohbette ticket yanıtı gönderilemez: JSON olarak kalsın
+                $(this).replaceWith($('<pre>').text(JSON.stringify(t, null, 2)));
+                return;
+            }
             const $k = taslakKarti(t);
             $(this).replaceWith($k);
             $k.find('select').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $k });
@@ -1101,7 +1410,7 @@ function oturumGoster(o, bekleyen) {
 
 function sohbetYukle(ilk) {
     clearTimeout(yoklamaZamanlayici);
-    postAjax({ action: 'sohbet', ticket_id: TICKET_ID, son_id: sonId }, function (res) {
+    postAjax(Object.assign({ action: 'sohbet', son_id: sonId }, sohbetKimlik()), function (res) {
         if (!res.success) { toast('error', res.message); return; }
         const d = res.data;
         (d.mesajlar || []).forEach(function (m) {
@@ -1159,9 +1468,11 @@ function gorselOnizlemeCiz() {
 function mesajGonder(metin) {
     metin = String(metin || '').trim();
     if (!metin && !bekleyenGorseller.length) return;
+    const baslangic = !TICKET_ID && !OTURUM_ID;   // yeni ticket'sız sohbet
     const fd = new FormData();
-    fd.append('action', 'mesaj_gonder');
-    fd.append('ticket_id', TICKET_ID);
+    fd.append('action', baslangic ? 'sohbet_baslat' : 'mesaj_gonder');
+    if (baslangic) fd.append('kaynak_id', $('#selKaynak').val() || 0);
+    else $.each(sohbetKimlik(), function (k, v) { fd.append(k, v); });
     fd.append('mesaj', metin);
     bekleyenGorseller.forEach(f => fd.append('gorseller[]', f, f.name));
 
@@ -1169,6 +1480,7 @@ function mesajGonder(metin) {
     $.ajax({ url: PAGE_PATH, type: 'POST', data: fd, processData: false, contentType: false, dataType: 'json' })
         .done(function (res) {
             if (!res.success) { Swal.fire('Uyarı', res.message, 'warning'); return; }
+            if (baslangic) { window.location.href = PAGE_PATH + '?oturum=' + parseInt(res.data.oturum_id, 10); return; }
             $('#txtMesaj').val('');
             bekleyenGorseller = [];
             gorselOnizlemeCiz();
@@ -1181,18 +1493,23 @@ function mesajGonder(metin) {
 $(function () {
     istatistikYukle();
     setInterval(istatistikYukle, 30000);
-    if (!TICKET_ID) return;
 
-    $('.rozet-degistir').each(function () { rozetCiz($(this)); })
-        .on('click', function () { rozetDegistir($(this)); });
+    if (!TICKET_ID && !OTURUM_ID) {
+        // Başlangıç ekranı: yeni ticket'sız sohbet
+        $('#selKaynak').select2({ theme: 'bootstrap-5', width: '100%' });
+        $('#formYeniSohbet').on('submit', function (e) { e.preventDefault(); mesajGonder($('#txtMesaj').val()); });
+    } else {
+        $('.rozet-degistir').each(function () { rozetCiz($(this)); })
+            .on('click', function () { rozetDegistir($(this)); });
 
-    sohbetYukle(true);
+        sohbetYukle(true);
 
-    $('#formMesaj').on('submit', function (e) { e.preventDefault(); mesajGonder($('#txtMesaj').val()); });
+        $('#formMesaj').on('submit', function (e) { e.preventDefault(); mesajGonder($('#txtMesaj').val()); });
+        $('.btn-hizli').on('click', function () { mesajGonder($(this).data('komut')); });
+    }
     $('#txtMesaj').on('keydown', function (e) {
         if (e.key === 'Enter' && e.ctrlKey) { e.preventDefault(); mesajGonder($(this).val()); }
     });
-    $('.btn-hizli').on('click', function () { mesajGonder($(this).data('komut')); });
 
     // Görsel: ataç, Ctrl+V yapıştırma, sürükle-bırak
     $('#btnGorsel').on('click', () => $('#fileGorsel').trigger('click'));
@@ -1202,7 +1519,7 @@ $(function () {
         const resimler = Array.from(ogeler).filter(o => o.kind === 'file' && o.type.startsWith('image/')).map(o => o.getAsFile());
         if (resimler.length) { e.preventDefault(); gorselEkle(resimler); }
     });
-    $('#formMesaj')
+    $('#formMesaj, #formYeniSohbet')
         .on('dragover', function (e) { e.preventDefault(); $(this).addClass('surukle'); })
         .on('dragleave drop', function () { $(this).removeClass('surukle'); })
         .on('drop', function (e) { e.preventDefault(); gorselEkle(e.originalEvent.dataTransfer.files); });
@@ -1212,6 +1529,7 @@ $(function () {
     });
 
     $(document).on('click', '.btn-taslak-onizle', function () { taslakOnizle($(this).closest('.ai-taslak')); });
+    $(document).on('click', '.btn-wa-onizle', function () { waOnizle($(this).closest('.ai-taslak')); });
 
     $(document).on('click', '.btn-geri-al', function () {
         const id = $(this).data('id');
@@ -1221,7 +1539,7 @@ $(function () {
             icon: 'warning', showCancelButton: true, confirmButtonText: 'Evet, geri al', cancelButtonText: 'Vazgeç'
         }).then(function (r) {
             if (!r.isConfirmed) return;
-            postAjax({ action: 'geri_al', ticket_id: TICKET_ID, degisiklik_id: id }, function (res) {
+            postAjax(Object.assign({ action: 'geri_al', degisiklik_id: id }, sohbetKimlik()), function (res) {
                 if (!res.success) { Swal.fire('Uyarı', res.message, 'warning'); return; }
                 toast('success', res.message);
                 sohbetYukle(false);

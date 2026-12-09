@@ -301,11 +301,21 @@ class EntegrasyonHelper
      *
      * @param string $telefon  Uluslararası format: 905551234567 (+ olmadan)
      * @param string $mesaj
+     * @param array  $gizli    Loga yazılmayacak değerler (şifre vb.); mesaj, istek ve yanıtta ******** ile maskelenir
      * @return array ['success' => bool, 'message' => string, 'data' => array]
      */
-    public function whatsappGonder(string $telefon, string $mesaj): array
+    public function whatsappGonder(string $telefon, string $mesaj, array $gizli = []): array
     {
         $baslangic = (int)(microtime(true) * 1000);
+        $gizli = array_values(array_filter($gizli, static fn($v) => (string)$v !== ''));
+        $maskele = static function ($v) use ($gizli) {
+            if (!$gizli || $v === null) return $v;
+            return json_decode(str_replace(
+                array_map(static fn($g) => trim(json_encode((string)$g, JSON_UNESCAPED_UNICODE), '"'), $gizli),
+                '********',
+                json_encode($v, JSON_UNESCAPED_UNICODE)
+            ), true);
+        };
 
         try {
             $kanal    = $this->getKanal('WHATSAPP');
@@ -314,8 +324,10 @@ class EntegrasyonHelper
             $baseUrl  = rtrim($kanal['Kanal_Endpoint'], '/');
             $apiKey   = $kanal['Kanal_Sifre'];
 
-            // Telefon numarası sadece rakam olmalı
-            $telefon = preg_replace('/\D/', '', $telefon);
+            // Telefon numarası sadece rakam olmalı; grup kimliği (...@g.us) olduğu gibi gider
+            if (!str_ends_with($telefon, '@g.us')) {
+                $telefon = preg_replace('/\D/', '', $telefon);
+            }
 
             $url = "{$baseUrl}/message/sendText/{$instance}";
 
@@ -356,27 +368,27 @@ class EntegrasyonHelper
 
                 $this->log(
                     $kanal['Kanal_Id'], 'WA_GONDER',
-                    $telefon, '', $mesaj,
-                    $payload, $yanit,
+                    $telefon, '', $maskele($mesaj),
+                    $maskele($payload), $maskele($yanit),
                     'SUCCESS', null, $baslangic
                 );
 
-                return ['success' => true, 'message' => 'WhatsApp mesajı gönderildi.', 'data' => $yanit];
+                return ['success' => true, 'message' => 'WhatsApp mesajı gönderildi.', 'data' => $maskele($yanit)];
             } else {
                 $hata = $yanit['message'] ?? $yanit['error'] ?? "HTTP {$httpCode}";
                 $this->log(
                     $kanal['Kanal_Id'], 'WA_GONDER',
-                    $telefon, '', $mesaj,
-                    $payload, $yanit,
+                    $telefon, '', $maskele($mesaj),
+                    $maskele($payload), $maskele($yanit),
                     'ERROR', (string)$httpCode, $hata, $baslangic
                 );
-                return ['success' => false, 'message' => $hata, 'data' => $yanit];
+                return ['success' => false, 'message' => $hata, 'data' => $maskele($yanit)];
             }
 
         } catch (Exception $e) {
             $this->log(
                 $kanal['Kanal_Id'] ?? 0, 'WA_GONDER',
-                $telefon, '', $mesaj, null, null,
+                $telefon, '', $maskele($mesaj), null, null,
                 'ERROR', null, $e->getMessage(), $baslangic
             );
             return ['success' => false, 'message' => $e->getMessage()];

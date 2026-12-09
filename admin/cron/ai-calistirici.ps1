@@ -430,14 +430,36 @@ function MesajYanitla($Satir) {
     DbCalistir "UPDATE dbo.Ticket_AI_Mesajlar SET Ticket_AI_Mesajlar_durum_id = @d, GuncellemeTarihi = GETDATE() WHERE Ticket_AI_Mesajlar_id = @id" @{ d = (DurumId 'calisiyor'); id = $mesajId }
     OturumGuncelle $oturumId @{ Ticket_AI_Oturumlari_durum_id = (DurumId 'calisiyor') }
 
+    $ticketsiz    = $null -eq (Deger $Satir 'Ticket_AI_Oturumlari_ticket_id')
+    $claudeOturum = Deger $Satir 'Ticket_AI_Oturumlari_claude_oturum'
     $dizin = Deger $Satir 'Ticket_AI_Oturumlari_proje_dizin'
+
+    # Ticket'siz sohbet: proje dizini ilk calistirmada secilen kaynaktan cozulur
+    $baglam = $null
+    if ($ticketsiz -and -not $claudeOturum) {
+        $kaynakAd = Deger $Satir 'kaynak_ad'
+        if (-not $dizin -and $kaynakAd) {
+            $dizin = ProjeDizini ([string](Deger $Satir 'kaynak_url'))
+            if ($dizin) {
+                OturumGuncelle $oturumId @{ Ticket_AI_Oturumlari_proje_dizin = $dizin }
+            } else {
+                MesajEkle $oturumId 'sistem' "Proje dizini bulunamadi ($kaynakAd); salt okuma calisilacak."
+            }
+        }
+        $projeNotu = $(if ($dizin) { "Proje: $kaynakAd ($dizin)" }
+                       elseif ($kaynakAd) { "Proje: $kaynakAd (dizin bulunamadi); calisma dizini $VhostKok (dosya duzenleme kapali)." }
+                       else { "Proje secilmedi; calisma dizini $VhostKok (dosya duzenleme kapali)." })
+        $baglam = "[Sistem: Ticket'siz sohbet #$oturumId. $projeNotu Sohbet acilisi: " +
+                  ([datetime]$Satir['oturum_tarih']).ToString('yyyy-MM-dd HH:mm:ss') + "]"
+    }
     if (-not $dizin) { $dizin = $VhostKok }
 
     # Yazma izni yalniz kullanicinin mesajiyla ve yalniz cozulmus proje dizininde acilir
     # (otomatik ilk analiz musteri metnini okudugu icin hep salt okuma kalir)
     $istem = [string]$Satir['Ticket_AI_Mesajlar_icerik']
-    $yeni = YeniTicketMesajlari $Satir
+    $yeni = $(if ($ticketsiz) { $null } else { YeniTicketMesajlari $Satir })
     if ($yeni) { $istem = $yeni + "`n`n[Kullanicinin mesaji]`n" + $istem }
+    if ($baglam) { $istem = $baglam + "`n`n" + $istem }
     $yedekDizin = $null
     if ((Ayar 'yazma_izni' '0') -eq '1' -and $dizin -ne $VhostKok) {
         $yedekDizin = (Join-Path (Ayar 'yedek_dizini' 'C:/ProgramData/TicketAI/yedek') "$oturumId\$mesajId") -replace '\\', '/'
@@ -445,7 +467,7 @@ function MesajYanitla($Satir) {
                  "aninda yansir; yalniz kullanicinin onayladigi degisikligi yap. Su an: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')]`n`n" + $istem
     }
 
-    $sonuc = ClaudeCalistir $oturumId (Deger $Satir 'Ticket_AI_Oturumlari_claude_oturum') $istem $dizin $yedekDizin
+    $sonuc = ClaudeCalistir $oturumId $claudeOturum $istem $dizin $yedekDizin
     if ($yedekDizin) { DegisiklikKaydet $oturumId $yedekDizin $dizin }
 
     $kod = $(if ($sonuc.basarili) { 'tamamlandi' } else { 'hata' })
@@ -539,9 +561,11 @@ function SiradakiIs {
 
     $mesaj = DbTek "SELECT TOP 1 m.Ticket_AI_Mesajlar_id, m.Ticket_AI_Mesajlar_icerik, m.Ticket_AI_Mesajlar_rol,
                o.Ticket_AI_Oturumlari_id, o.Ticket_AI_Oturumlari_claude_oturum, o.Ticket_AI_Oturumlari_proje_dizin,
-               o.Ticket_AI_Oturumlari_ticket_id, o.Ticket_AI_Oturumlari_son_mesaj_id, o.OlusturmaTarihi AS oturum_tarih
+               o.Ticket_AI_Oturumlari_ticket_id, o.Ticket_AI_Oturumlari_son_mesaj_id, o.OlusturmaTarihi AS oturum_tarih,
+               kay.Ticket_Kaynak_ad AS kaynak_ad, kay.Ticket_Kaynak_api_url AS kaynak_url
         FROM dbo.Ticket_AI_Mesajlar m
         INNER JOIN dbo.Ticket_AI_Oturumlari o ON o.Ticket_AI_Oturumlari_id = m.Ticket_AI_Mesajlar_oturum_id
+        LEFT JOIN dbo.Ticket_Kaynak kay ON kay.Ticket_Kaynak_id = o.Ticket_AI_Oturumlari_kaynak_id
         WHERE m.Ticket_AI_Mesajlar_rol IN ('kullanici', 'geri_al') AND m.Ticket_AI_Mesajlar_durum_id = @k
           AND m.Durum = 1 AND o.Durum = 1
         ORDER BY m.Ticket_AI_Mesajlar_id" @{ k = $kuyrukta }
@@ -550,9 +574,10 @@ function SiradakiIs {
         return $true
     }
 
+    # Ticket'siz sohbet otomatik analiz edilmez; ilk kullanici mesajiyla (yukarida) baslar
     $oturum = DbTek "SELECT TOP 1 Ticket_AI_Oturumlari_id, Ticket_AI_Oturumlari_ticket_id
         FROM dbo.Ticket_AI_Oturumlari
-        WHERE Ticket_AI_Oturumlari_durum_id = @k AND Durum = 1
+        WHERE Ticket_AI_Oturumlari_durum_id = @k AND Durum = 1 AND Ticket_AI_Oturumlari_ticket_id IS NOT NULL
         ORDER BY Ticket_AI_Oturumlari_id" @{ k = $kuyrukta }
     if (-not $oturum) { return $false }
 
