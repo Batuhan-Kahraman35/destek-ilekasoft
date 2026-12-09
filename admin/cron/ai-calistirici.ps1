@@ -314,8 +314,23 @@ function ClaudeCalistir([int]$OturumId, [string]$ClaudeOturum, [string]$Istem, [
     $yasaklar    = @()
     $ortam       = @{}
 
+    # Talimat: global CLAUDE.md -> proje CLAUDE.md -> ai-talimat.md (panel kurallari en sonda, ustun).
+    # --setting-sources bos oldugu icin CLAUDE.md'ler kendiliginden yuklenmez; birlestirilip verilir.
+    $talimatDizini = 'C:/ProgramData/TicketAI/talimat'
+    [void](New-Item -ItemType Directory -Force $talimatDizini)
+    $parcalar = @()
+    foreach ($kaynak in @((Join-Path $env:USERPROFILE '.claude\CLAUDE.md'), (Join-Path $Dizin 'CLAUDE.md'))) {
+        if (Test-Path -LiteralPath $kaynak) {
+            $parcalar += "# Kurallar: $kaynak`r`n`r`n" + [IO.File]::ReadAllText($kaynak, $Utf8)
+        }
+    }
+    $parcalar += [IO.File]::ReadAllText($TalimatDosya, $Utf8)
+    $birlesik = "$talimatDizini/oturum-$OturumId.md"
+    [IO.File]::WriteAllText($birlesik, ($parcalar -join "`r`n`r`n"), $Utf8)
+
     $arg = @('-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config',
-             '--append-system-prompt-file', $TalimatDosya,
+             '--setting-sources', '',                 # user/project/local allow kurallari devralinmaz
+             '--append-system-prompt-file', $birlesik,
              '--system-prompt-snapshot', 'off',      # --resume'da da guncel ai-talimat.md kullanilsin
              '--add-dir', $VhostKok, '--add-dir', $sorguDizini,
              '--max-turns', (Ayar 'azami_tur' '40'))
