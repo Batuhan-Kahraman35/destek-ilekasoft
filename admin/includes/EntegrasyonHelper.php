@@ -396,6 +396,138 @@ class EntegrasyonHelper
     }
 
     /**
+     * WhatsApp ile yerel bir dosyayı gönderir (içerik base64 olarak Evolution API'ye iletilir).
+     *
+     * @param string $telefon  Uluslararası format: 905551234567 veya grup kimliği (...@g.us)
+     * @param string $dosyaYol Sunucudaki tam dosya yolu
+     * @param string $aciklama Dosyanın altında görünecek metin
+     * @return array ['success' => bool, 'message' => string, 'data' => array]
+     */
+    public function whatsappDosyaGonder(string $telefon, string $dosyaYol, string $aciklama = ''): array
+    {
+        $baslangic = (int)(microtime(true) * 1000);
+        $dosyaAd   = basename(str_replace('\\', '/', $dosyaYol));
+
+        try {
+            $bilgi    = self::whatsappDosyaBilgi($dosyaYol);
+            $kanal    = $this->getKanal('WHATSAPP');
+            $instance = $kanal['params']['instance'] ?? 'default';
+            $url      = rtrim($kanal['Kanal_Endpoint'], '/') . "/message/sendMedia/{$instance}";
+
+            // Telefon numarası sadece rakam olmalı; grup kimliği (...@g.us) olduğu gibi gider
+            if (!str_ends_with($telefon, '@g.us')) {
+                $telefon = preg_replace('/\D/', '', $telefon);
+            }
+
+            $payload = [
+                'number'    => $telefon,
+                'mediatype' => $bilgi['tur'],
+                'mimetype'  => $bilgi['mime'],
+                'fileName'  => $bilgi['ad'],
+                'caption'   => $aciklama,
+            ];
+
+            $icerik = file_get_contents($dosyaYol);
+            if ($icerik === false) {
+                throw new Exception("Dosya okunamadı: {$dosyaAd}");
+            }
+
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST           => true,
+                CURLOPT_POSTFIELDS     => json_encode($payload + ['media' => base64_encode($icerik)], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+                CURLOPT_HTTPHEADER     => [
+                    'Content-Type: application/json',
+                    'apikey: ' . $kanal['Kanal_Sifre'],
+                ],
+                CURLOPT_TIMEOUT        => 120,
+            ]);
+            unset($icerik);
+
+            $response  = curl_exec($ch);
+            $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlError = curl_error($ch);
+            curl_close($ch);
+
+            if ($curlError) {
+                throw new Exception("cURL hatası: {$curlError}");
+            }
+
+            $yanit    = json_decode($response, true) ?? ['raw' => $response];
+            $basarili = $httpCode >= 200 && $httpCode < 300;
+            $hata     = null;
+
+            if ($basarili) {
+                // mediaKey ve dosya bağlantısı loga yazılmaz, çağırana dönmez
+                $yanit = [
+                    'key'    => ['id' => $yanit['key']['id'] ?? null],
+                    'status' => $yanit['status'] ?? null,
+                ];
+
+                $this->db->execute(
+                    "UPDATE EntegrasyonKanallari SET Kanal_Son_Kullanim = GETDATE() WHERE Kanal_Id = ?",
+                    [$kanal['Kanal_Id']]
+                );
+            } else {
+                $detay = $yanit['response']['message'] ?? $yanit['message'] ?? $yanit['error'] ?? '';
+                $hata  = "HTTP {$httpCode} " . (is_string($detay) ? $detay : json_encode($detay, JSON_UNESCAPED_UNICODE));
+            }
+
+            // Dosya içeriği loga yazılmaz, yalnız boyutu yazılır
+            $this->log(
+                $kanal['Kanal_Id'], 'WA_DOSYA',
+                $telefon, $bilgi['ad'], $aciklama,
+                $payload + ['boyut' => $bilgi['boyut']], $yanit,
+                $basarili ? 'SUCCESS' : 'ERROR', $hata, $baslangic
+            );
+
+            return ['success' => $basarili, 'message' => $hata ?? 'WhatsApp dosyası gönderildi.', 'data' => $yanit];
+
+        } catch (Exception $e) {
+            $this->log(
+                $kanal['Kanal_Id'] ?? 0, 'WA_DOSYA',
+                $telefon, $dosyaAd, $aciklama, null, null,
+                'ERROR', $e->getMessage(), $baslangic
+            );
+            return ['success' => false, 'message' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Gönderilecek dosyayı doğrular; adını, boyutunu, MIME türünü ve Evolution medya türünü döner.
+     */
+    public static function whatsappDosyaBilgi(string $dosyaYol): array
+    {
+        if (!is_file($dosyaYol) || !is_readable($dosyaYol)) {
+            throw new Exception("Dosya bulunamadı veya okunamıyor: {$dosyaYol}");
+        }
+
+        $boyut = (int)filesize($dosyaYol);
+        if ($boyut === 0) {
+            throw new Exception("Dosya boş: {$dosyaYol}");
+        }
+        // base64 + JSON kopyaları 128 MB PHP bellek sınırına sığmalı
+        if ($boyut > 16 * 1024 * 1024) {
+            throw new Exception('Dosya 16 MB sınırını aşıyor: ' . round($boyut / 1048576, 1) . ' MB');
+        }
+
+        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($dosyaYol) ?: 'application/octet-stream';
+
+        return [
+            'ad'    => basename(str_replace('\\', '/', $dosyaYol)),
+            'boyut' => $boyut,
+            'mime'  => $mime,
+            // Diğer biçimler (svg, webp, avi vb.) belge olarak gider
+            'tur'   => match ($mime) {
+                'image/jpeg', 'image/png' => 'image',
+                'video/mp4'               => 'video',
+                default                   => 'document',
+            },
+        ];
+    }
+
+    /**
      * WhatsApp instance durumunu kontrol eder.
      * @return array ['success' => bool, 'state' => string, 'data' => array]
      */

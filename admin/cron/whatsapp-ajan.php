@@ -24,6 +24,9 @@
  *                     Verilmezse proje seçilmez; ipuçları raporlanır, karar kullanıcıya sorulur.
  *   --mesaj-dosya=    Gönderilecek metni içeren dosya (UTF-8)
  *   --mesaj=          Metni doğrudan verir (kısa mesajlar için; dosya tercih edilir)
+ *   --dosya=          Gönderilecek dosya (tam yol veya proje köküne göre; en çok 16 MB).
+ *                     Metin verilirse dosyanın açıklaması olur, verilmezse dosya tek başına gider.
+ *                     Dosya D:/Inetpub/vhosts/ornekproje.com altında olmalı (open_basedir); temp/ uygundur.
  *   --onizleme        Taslak modu: mesaj GÖNDERİLMEZ, gidecek içerik raporlanır
  *                     (--taslak / --dry-run eş anlamlı)
  *
@@ -596,8 +599,22 @@ function komutYanit(Database $db, string $hedefGirdi, array $secenek): array
         $mesaj = trim((string)$secenek['mesaj']);
     }
 
-    if ($mesaj === '') {
-        throw new Exception('Gonderilecek metin bos. --mesaj-dosya= veya --mesaj= verin.');
+    $dosyaYol = null;
+    $dosya    = null;
+    if (isset($secenek['dosya'])) {
+        $dosyaYol = $secenek['dosya'];
+        if (!is_file($dosyaYol)) {
+            $dosyaYol = dirname(__DIR__, 2) . '/' . ltrim(str_replace('\\', '/', $secenek['dosya']), '/');
+        }
+        if (!is_file($dosyaYol)) {
+            throw new Exception("Gonderilecek dosya bulunamadi: {$secenek['dosya']} (dosya D:/Inetpub/vhosts/ornekproje.com altinda olmali)");
+        }
+        $dosyaYol = realpath($dosyaYol);
+        $dosya    = ['yol' => $dosyaYol] + EntegrasyonHelper::whatsappDosyaBilgi($dosyaYol);
+    }
+
+    if ($mesaj === '' && $dosya === null) {
+        throw new Exception('Gonderilecek metin bos. --mesaj-dosya=, --mesaj= veya --dosya= verin.');
     }
 
     $kanal = whatsappKanaliGetir($db);
@@ -615,18 +632,24 @@ function komutYanit(Database $db, string $hedefGirdi, array $secenek): array
         'satir'    => substr_count($mesaj, "\n") + 1,
         'mesaj'    => $mesaj,
     ];
+    if ($dosya !== null) {
+        $rapor['dosya'] = $dosya;
+    }
 
     if ($onizleme) {
         $rapor['yapilacaklar'] = [
-            "POST {$kanal['base_url']}/message/sendText/{$kanal['instance']} cagrilacak",
-            'EntegrasyonLoglari tablosuna WA_GONDER kaydi yazilacak',
+            "POST {$kanal['base_url']}/message/" . ($dosya !== null ? 'sendMedia' : 'sendText') . "/{$kanal['instance']} cagrilacak",
+            'EntegrasyonLoglari tablosuna ' . ($dosya !== null ? 'WA_DOSYA' : 'WA_GONDER') . ' kaydi yazilacak',
             'EntegrasyonKanallari.Kanal_Son_Kullanim guncellenecek',
         ];
         return $rapor;
     }
 
     $helper = new EntegrasyonHelper($db);
-    $sonuc  = $helper->whatsappGonder($hedef['tip'] === 'grup' ? $hedef['jid'] : $hedef['numara'], $mesaj);
+    $alici  = $hedef['tip'] === 'grup' ? $hedef['jid'] : $hedef['numara'];
+    $sonuc  = $dosya !== null
+        ? $helper->whatsappDosyaGonder($alici, $dosyaYol, $mesaj)
+        : $helper->whatsappGonder($alici, $mesaj);
 
     $rapor['basarili'] = (bool)($sonuc['success'] ?? false);
     $rapor['sonuc']    = $sonuc['message'] ?? null;
