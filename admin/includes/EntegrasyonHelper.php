@@ -568,7 +568,6 @@ class EntegrasyonHelper
                 $instance, '', '',
                 ['instance' => $instance], $yanit,
                 ($httpCode === 200 ? 'SUCCESS' : 'ERROR'),
-                ($httpCode !== 200 ? (string)$httpCode : null),
                 ($httpCode !== 200 ? "HTTP {$httpCode}" : null),
                 $baslangic
             );
@@ -748,7 +747,7 @@ class EntegrasyonHelper
                 ['connected' => $sonuc],
                 $sonuc ? 'SUCCESS' : 'ERROR',
                 $sonuc ? null : 'Bağlantı reddedildi.',
-                null, $baslangic
+                $baslangic
             );
 
             return $sonuc
@@ -800,7 +799,6 @@ class EntegrasyonHelper
                 '', '', '',
                 ['url' => $url], ['raw' => $response],
                 ($httpCode === 200 ? 'SUCCESS' : 'ERROR'),
-                ($httpCode !== 200 ? (string)$httpCode : null),
                 ($httpCode !== 200 ? "HTTP {$httpCode}" : null),
                 $baslangic
             );
