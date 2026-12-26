@@ -177,6 +177,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <link href="https://cdn.jsdelivr.net/npm/select2-bootstrap-5-theme@1.3.0/dist/select2-bootstrap-5-theme.min.css" rel="stylesheet">
     <link href="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.min.css" rel="stylesheet">
     <link rel="stylesheet" href="/admin/assets/css/custom.css">
+    <style>
+        /* Dosya ekleme alanı (sürükle-bırak + Ctrl+V) */
+        #dropZone {
+            border: 2px dashed #ced4da;
+            border-radius: 8px;
+            padding: 1rem;
+            text-align: center;
+            cursor: pointer;
+            background: #f8f9fa;
+            transition: border-color .15s, background-color .15s;
+        }
+        #dropZone:hover { border-color: #0d6efd; background: #f1f7ff; }
+        #dropZone.dz-aktif { border-color: #0d6efd; background: #e7f1ff; }
+        #dropZone .dz-metin { font-size: 0.82rem; color: #6c757d; }
+        .ek-onizleme-item {
+            position: relative;
+            width: 84px;
+            border: 1px solid #dee2e6;
+            border-radius: 6px;
+            padding: 4px;
+            background: #fff;
+            text-align: center;
+        }
+        .ek-onizleme-item img { width: 100%; height: 52px; object-fit: cover; border-radius: 4px; }
+        .ek-onizleme-item .dosya-ikon { height: 52px; display: flex; align-items: center; justify-content: center; font-size: 1.6rem; color: #6c757d; }
+        .ek-onizleme-item .dosya-ad {
+            font-size: 0.66rem; line-height: 1.1; margin-top: 3px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .ek-onizleme-item .btn-ek-kaldir {
+            position: absolute; top: -8px; right: -8px;
+            width: 20px; height: 20px; line-height: 1; padding: 0;
+            border-radius: 50%;
+        }
+    </style>
 </head>
 <body class="layout-fixed sidebar-expand-lg sidebar-open bg-body-tertiary">
 <div class="app-wrapper">
@@ -294,9 +329,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <!-- Dosya Ekleri -->
                                     <div class="mb-4">
                                         <label class="form-label fw-semibold">Dosya Ekle</label>
-                                        <input type="file" class="form-control" id="dosyalar" name="dosyalar[]" multiple
+                                        <div id="dropZone">
+                                            <div><i class="bi bi-cloud-arrow-up fs-4 text-secondary"></i></div>
+                                            <div class="dz-metin">
+                                                Dosyaları buraya <strong>sürükleyip bırakın</strong>,
+                                                <strong>Ctrl+V</strong> ile yapıştırın veya
+                                                <span class="text-primary text-decoration-underline">tıklayıp seçin</span>
+                                            </div>
+                                        </div>
+                                        <input type="file" id="inputDosyalar" class="d-none" multiple
                                                accept=".jpg,.jpeg,.png,.gif,.pdf,.doc,.docx,.xls,.xlsx,.txt">
-                                        <div class="form-text">Maks. 10MB per dosya. İzin verilen: jpg, png, gif, pdf, doc, docx, xls, xlsx, txt</div>
+                                        <div id="pasted-files-container" class="mt-2 d-flex flex-wrap gap-2"></div>
+                                        <div class="form-text">Birden fazla dosya eklenebilir. Dosya başına maks. 10MB. İzin verilen: jpg, png, gif, pdf, doc, docx, xls, xlsx, txt</div>
                                     </div>
 
                                     <div class="d-flex gap-2">
@@ -350,6 +394,18 @@ function postAjax(data, callback, formData) {
     });
 }
 
+function escHtml(str) {
+    if (!str) return '';
+    return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function boyutFormat(bytes) {
+    if (!bytes) return '';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024*1024) return (bytes/1024).toFixed(1) + ' KB';
+    return (bytes/(1024*1024)).toFixed(1) + ' MB';
+}
+
 $(document).ready(function () {
     // Form seçeneklerini yükle
     postAjax({ action: 'form_options' }, function (res) {
@@ -381,6 +437,111 @@ $(document).ready(function () {
         });
     });
 
+    // -------------------------------------------------------
+    // Dosya ekleme: sürükle-bırak + Ctrl+V + tıkla-seç
+    // -------------------------------------------------------
+    let secilenDosyalar = [];
+    const IZINLI_UZANTILAR = ['jpg','jpeg','png','gif','pdf','doc','docx','xls','xlsx','txt'];
+    const MAKS_BOYUT = 10 * 1024 * 1024;
+
+    function dosyaIkonu(ad) {
+        const uzanti = (ad.split('.').pop() || '').toLowerCase();
+        if (uzanti === 'pdf') return 'bi-file-earmark-pdf text-danger';
+        if (['doc','docx'].includes(uzanti)) return 'bi-file-earmark-word text-primary';
+        if (['xls','xlsx'].includes(uzanti)) return 'bi-file-earmark-excel text-success';
+        if (uzanti === 'txt') return 'bi-file-earmark-text';
+        return 'bi-file-earmark';
+    }
+
+    function onizlemeCiz() {
+        const kap = $('#pasted-files-container').empty();
+        secilenDosyalar.forEach(function (f, i) {
+            if (f === null) return;
+            const gorsel = f.type.startsWith('image/');
+            const ust = gorsel
+                ? `<img src="${URL.createObjectURL(f)}" alt="">`
+                : `<div class="dosya-ikon"><i class="bi ${dosyaIkonu(f.name)}"></i></div>`;
+            kap.append(`
+                <div class="ek-onizleme-item" data-index="${i}" title="${escHtml(f.name)} (${boyutFormat(f.size)})">
+                    ${ust}
+                    <div class="dosya-ad">${escHtml(f.name)}</div>
+                    <button type="button" class="btn btn-danger btn-ek-kaldir" title="Kaldır">&times;</button>
+                </div>`);
+        });
+    }
+
+    function dosyalariEkle(dosyalar) {
+        let eklenen = 0;
+        const hatalar = [];
+        Array.from(dosyalar || []).forEach(function (f) {
+            const uzanti = (f.name.split('.').pop() || '').toLowerCase();
+            if (!IZINLI_UZANTILAR.includes(uzanti)) { hatalar.push(escHtml(f.name) + ' – desteklenmeyen dosya türü'); return; }
+            if (f.size > MAKS_BOYUT) { hatalar.push(escHtml(f.name) + ' – 10MB sınırını aşıyor'); return; }
+            secilenDosyalar.push(f);
+            eklenen++;
+        });
+        if (eklenen) {
+            onizlemeCiz();
+            Swal.fire({ toast: true, position: 'top-end', icon: 'success', title: eklenen + ' dosya eklendi', showConfirmButton: false, timer: 1500 });
+        }
+        if (hatalar.length) {
+            Swal.fire('Eklenemeyen dosyalar', hatalar.join('<br>'), 'warning');
+        }
+    }
+
+    // Tıkla-seç
+    $('#dropZone').on('click', function () { $('#inputDosyalar').trigger('click'); });
+    $('#inputDosyalar').on('change', function () {
+        dosyalariEkle(this.files);
+        this.value = '';
+    });
+
+    // Sürükle-bırak
+    $('#dropZone').on('dragover dragenter', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        $(this).addClass('dz-aktif');
+    }).on('dragleave dragend drop', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        $(this).removeClass('dz-aktif');
+    }).on('drop', function (e) {
+        const dt = e.originalEvent.dataTransfer;
+        if (dt && dt.files && dt.files.length) dosyalariEkle(dt.files);
+    });
+
+    // Tarayıcının sayfa dışına bırakılan dosyayı açmasını engelle
+    $(document).on('dragover drop', function (e) {
+        if (!$(e.target).closest('#dropZone').length) e.preventDefault();
+    });
+
+    // Panodan yapıştırma (Ctrl+V) — görsel ve dosya
+    $(document).on('paste', function (e) {
+        const items = (e.clipboardData || e.originalEvent.clipboardData || {}).items;
+        if (!items) return;
+        const yeniler = [];
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.kind !== 'file') continue;
+            const blob = item.getAsFile();
+            if (!blob) continue;
+            if (blob.name && blob.name !== 'image.png') {
+                yeniler.push(blob);
+            } else {
+                const uzanti = (item.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+                yeniler.push(new File([blob], 'yapistirilan_' + Date.now() + '_' + i + '.' + uzanti, { type: item.type }));
+            }
+        }
+        if (yeniler.length) {
+            e.preventDefault();
+            dosyalariEkle(yeniler);
+        }
+    });
+
+    $(document).on('click', '.btn-ek-kaldir', function () {
+        const index = $(this).closest('.ek-onizleme-item').data('index');
+        secilenDosyalar[index] = null;
+        onizlemeCiz();
+    });
+
     // Form gönder
     let gonderiliyor = false;
     $('#formTicket').on('submit', function (e) {
@@ -398,6 +559,9 @@ $(document).ready(function () {
         if (!oncId)    { Swal.fire('Uyarı', 'Öncelik seçiniz.', 'warning'); return; }
 
         const fd = new FormData(this);
+        secilenDosyalar.forEach(function (f) {
+            if (f !== null) fd.append('dosyalar[]', f);
+        });
         fd.append('action', 'ticket_ekle');
 
         gonderiliyor = true;

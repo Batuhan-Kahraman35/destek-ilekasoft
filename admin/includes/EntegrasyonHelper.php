@@ -380,7 +380,7 @@ class EntegrasyonHelper
                     $kanal['Kanal_Id'], 'WA_GONDER',
                     $telefon, '', $maskele($mesaj),
                     $maskele($payload), $maskele($yanit),
-                    'ERROR', (string)$httpCode, $hata, $baslangic
+                    'ERROR', "HTTP {$httpCode} " . (is_string($hata) ? $maskele($hata) : json_encode($maskele($hata), JSON_UNESCAPED_UNICODE)), $baslangic
                 );
                 return ['success' => false, 'message' => $hata, 'data' => $maskele($yanit)];
             }
@@ -389,7 +389,7 @@ class EntegrasyonHelper
             $this->log(
                 $kanal['Kanal_Id'] ?? 0, 'WA_GONDER',
                 $telefon, '', $maskele($mesaj), null, null,
-                'ERROR', null, $e->getMessage(), $baslangic
+                'ERROR', $e->getMessage(), $baslangic
             );
             return ['success' => false, 'message' => $e->getMessage()];
         }
@@ -675,7 +675,6 @@ class EntegrasyonHelper
                 $numbers, '', $mesaj,
                 ['xml' => $xml], $yanit,
                 ($basarili ? 'SUCCESS' : 'ERROR'),
-                $basarili ? null : (string)$httpCode,
                 $hataMsg, $baslangic
             );
 
@@ -688,7 +687,7 @@ class EntegrasyonHelper
                 $kanal['Kanal_Id'] ?? 0, 'SMS_GONDER',
                 is_array($telefon) ? implode(',', $telefon) : $telefon,
                 '', $mesaj, null, null,
-                'ERROR', null, $e->getMessage(), $baslangic
+                'ERROR', $e->getMessage(), $baslangic
             );
             return ['success' => false, 'message' => $e->getMessage()];
         }
