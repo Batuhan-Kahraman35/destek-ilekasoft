@@ -103,6 +103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $kategoriId = $_POST['kategori_id'] ?? '';
             $atananId   = $_POST['atanan_id']   ?? '';
             $olusturanId = $_POST['olusturan_id'] ?? '';
+            $kaynakId   = $_POST['kaynak_id']   ?? '';
             $search     = trim($_POST['search'] ?? '');
             $tarihBas   = $_POST['tarih_bas']   ?? '';
             $tarihBit   = $_POST['tarih_bit']   ?? '';
@@ -132,6 +133,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($olusturanId !== '') {
                 $whereConditions[] = "t.Tickets_olusturan_kullanici_id = ?";
                 $params[] = intval($olusturanId);
+            }
+            if ($kaynakId === '0') { // Panel (kaynaksız)
+                $whereConditions[] = "t.Tickets_kaynak_id IS NULL";
+            } elseif ($kaynakId !== '') {
+                $whereConditions[] = "t.Tickets_kaynak_id = ?";
+                $params[] = intval($kaynakId);
             }
             if ($search !== '') {
                 $whereConditions[] = "(t.Tickets_no LIKE ? OR t.Tickets_konu LIKE ?)";
@@ -903,6 +910,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <option value="">Tümü</option>
                                     </select>
                                 </div>
+                                <div class="col-12 col-md-3">
+                                    <label class="form-label">Kaynak</label>
+                                    <select id="filtre-kaynak" class="form-select select2-basic">
+                                        <option value="">Tümü</option>
+                                        <option value="0">Panel (kaynaksız)</option>
+                                    </select>
+                                </div>
                                 <?php endif; ?>
                                 <div class="col-12 col-md-3">
                                     <label class="form-label">Açılış Tarihi (Başlangıç)</label>
@@ -1333,7 +1347,7 @@ $(document).ready(function () {
     $('#btnFiltrele').on('click', function () { loadListe(); geriSayimBaslat(); });
     $('#btnFiltreTemizle').on('click', function () {
         $('#filtre-durum').val('acik').trigger('change');
-        $('#filtre-oncelik, #filtre-kategori, #filtre-atanan, #filtre-olusturan').val('').trigger('change');
+        $('#filtre-oncelik, #filtre-kategori, #filtre-atanan, #filtre-olusturan, #filtre-kaynak').val('').trigger('change');
         $('#filtre-tarih-bas, #filtre-tarih-bit, #filtre-search').val('');
         _bilinen_ticket_ids = null;
         _ilk_yukleme = true;
@@ -1504,7 +1518,7 @@ function loadFilterOptions() {
                 $('#filtre-atanan, #filtre-olusturan, #atama-select, #ayir-atanan').append(`<option value="${d.id}">${escHtml(d.ad)}</option>`);
             });
             (res.data.kaynaklar || []).forEach(function (d) {
-                $('#kaynak-select').append(`<option value="${d.id}">${escHtml(d.ad)}${d.kod ? ' (' + escHtml(d.kod) + ')' : ''}</option>`);
+                $('#filtre-kaynak, #kaynak-select').append(`<option value="${d.id}">${escHtml(d.ad)}${d.kod ? ' (' + escHtml(d.kod) + ')' : ''}</option>`);
             });
         }
 
@@ -1526,6 +1540,7 @@ function loadListe() {
         kategori_id: $('#filtre-kategori').val() || '',
         atanan_id:   IS_ADMIN ? ($('#filtre-atanan').val() || '') : '',
         olusturan_id: IS_ADMIN ? ($('#filtre-olusturan').val() || '') : '',
+        kaynak_id:   IS_ADMIN ? ($('#filtre-kaynak').val() || '') : '',
         tarih_bas:   $('#filtre-tarih-bas').val() || '',
         tarih_bit:   $('#filtre-tarih-bit').val() || '',
         search:      $('#filtre-search').val()   || ''
