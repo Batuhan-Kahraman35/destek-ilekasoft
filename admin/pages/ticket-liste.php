@@ -267,6 +267,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         // -----------------------------------------------------------------
+        // ticket_toplu_durum
+        // -----------------------------------------------------------------
+        if ($action === 'ticket_toplu_durum') {
+            if (!$pagePermissions['can_edit']) throw new Exception('Düzenleme yetkiniz bulunmamaktadır.');
+
+            $ids     = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ticket_ids'] ?? [])), fn($v) => $v > 0)));
+            $durumId = intval($_POST['durum_id'] ?? 0);
+            if (empty($ids)) throw new Exception('Ticket seçilmedi.');
+            if (count($ids) > 500) throw new Exception('Tek seferde en fazla 500 ticket güncellenebilir.');
+
+            $durum = $db->fetchOne("SELECT Ticket_Durumlar_kapatma_durumu FROM Ticket_Durumlar WHERE Ticket_Durumlar_id = ? AND Durum = 1", [$durumId]);
+            if (!$durum) throw new Exception('Geçersiz durum.');
+
+            $now    = app_now();
+            $set    = "Tickets_durum_id = ?, GuncelleyenKullanici = ?, GuncellemeTarihi = ?";
+            $params = [$durumId, $user['kullanici_id'], $now];
+            if ($durum['Ticket_Durumlar_kapatma_durumu']) {
+                $set .= ", Tickets_kapanis_tarihi = ?, Tickets_musteri_cevap_var = 0";
+                $params[] = $now;
+            }
+
+            // Zaten seçilen durumda olanlara dokunulmaz (kapanış tarihi korunur)
+            $yer   = implode(',', array_fill(0, count($ids), '?'));
+            $where = "t.Durum = 1 AND t.Tickets_durum_id <> ? AND t.Tickets_id IN ($yer)" . ($isAdmin ? '' : $ticketYetkiWhere);
+            $stmt  = $db->query("UPDATE t SET $set FROM Tickets t WHERE $where", array_merge($params, [$durumId], $ids));
+            if ($stmt === false) throw new Exception('Durum güncellenemedi.');
+
+            echo json_encode(['success' => true, 'message' => sqlsrv_rows_affected($stmt) . ' ticket güncellendi.']);
+            exit;
+        }
+
+        // -----------------------------------------------------------------
         // kategori_guncelle
         // -----------------------------------------------------------------
         if ($action === 'kategori_guncelle') {
@@ -954,6 +986,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </button>
                             <button class="btn btn-warning btn-sm" id="btnAyir" style="display:none;" onclick="ticketAyirModalAc()">
                                 <i class="bi bi-scissors me-1"></i> Ayır
+                            </button>
+                            <?php endif; ?>
+                            <?php if ($pagePermissions['can_edit'] ?? false): ?>
+                            <button class="btn btn-primary btn-sm" id="btnTopluDurum" style="display:none;" onclick="ticketTopluDurum()">
+                                <i class="bi bi-arrow-repeat me-1"></i> Durum Değiştir (<span id="seciliDurumSayi">0</span>)
                             </button>
                             <?php endif; ?>
                             <?php if ($pagePermissions['can_delete'] ?? false): ?>
@@ -1679,14 +1716,18 @@ function saveOncelik() {
 }
 
 function saveDurum() {
-    const ticketId = $('#durum-ticket-id').val();
-    const durumId  = $('#durum-select').val();
+    const ids     = $('#durum-ticket-id').val().split(','); // toplu seçimde virgüllü liste
+    const durumId = $('#durum-select').val();
     if (!durumId) { Swal.fire('Uyarı', 'Lütfen bir durum seçin.', 'warning'); return; }
 
-    postAjax({ action: 'durum_guncelle', ticket_id: ticketId, durum_id: durumId }, function (res) {
+    const istek = ids.length > 1
+        ? { action: 'ticket_toplu_durum', ticket_ids: ids, durum_id: durumId }
+        : { action: 'durum_guncelle', ticket_id: ids[0], durum_id: durumId };
+
+    postAjax(istek, function (res) {
         if (res.success) {
             bootstrap.Modal.getInstance(document.getElementById('modalDurum')).hide();
-            Swal.fire({ icon: 'success', title: 'Güncellendi', timer: 1500, showConfirmButton: false });
+            Swal.fire({ icon: 'success', title: ids.length > 1 ? res.message : 'Güncellendi', timer: 1500, showConfirmButton: false });
             loadListe();
         } else {
             Swal.fire('Hata', res.message, 'error');
@@ -1769,9 +1810,20 @@ function seciliGuncelle() {
     const sayi = $('.ticket-check:checked').length;
     $('#seciliSayi').text(sayi);
     $('#seciliSilSayi').text(sayi);
+    $('#seciliDurumSayi').text(sayi);
     $('#btnBirlestir').toggle(sayi >= 2);
     $('#btnAyir').toggle(sayi === 1);
     $('#btnTopluSil').toggle(sayi >= 1);
+    $('#btnTopluDurum').toggle(sayi >= 1);
+}
+
+// -------------------------------------------------------
+// Toplu durum değişikliği
+// -------------------------------------------------------
+function ticketTopluDurum() {
+    const ids = $('.ticket-check:checked').map(function () { return $(this).val(); }).get();
+    if (!ids.length) return;
+    durumGuncelle(ids.join(','), '');
 }
 
 // -------------------------------------------------------
