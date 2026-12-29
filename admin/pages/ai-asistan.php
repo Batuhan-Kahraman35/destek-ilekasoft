@@ -733,7 +733,14 @@ $sonSohbetler = $baslangic ? $db->fetchAll(
      ORDER BY o.Ticket_AI_Oturumlari_id DESC"
 ) : [];
 
-$hizliKomutlar = ['onay', 'işlem yok', 'sadece analiz'];
+// komut => [buton rengi, simge]
+$hizliKomutlar = [
+    'onay'          => ['success', 'bi-check-lg'],
+    'işlem yok'     => ['secondary', 'bi-slash-circle'],
+    'sadece analiz' => ['info', 'bi-search'],
+    'cevap geldi'   => ['warning', 'bi-chat-left-dots'],
+    'cevap gönder'  => ['primary', 'bi-send'],
+];
 
 // Taslak kartı seçenekleri
 $taslakDurumlar = $ticket ? $db->fetchAll(
@@ -1032,8 +1039,8 @@ $taslakPersoneller = $ticket ? $db->fetchAll(
                             </div>
                             <div class="card-footer">
                                 <div class="d-flex flex-wrap gap-1 mb-2">
-                                    <?php foreach ($hizliKomutlar as $komut): ?>
-                                    <button type="button" class="btn btn-outline-secondary btn-sm btn-hizli" data-komut="<?= htmlspecialchars($komut) ?>"><?= htmlspecialchars($komut) ?></button>
+                                    <?php foreach ($hizliKomutlar as $komut => [$renk, $simge]): ?>
+                                    <button type="button" class="btn btn-outline-<?= $renk ?> btn-sm btn-hizli" data-komut="<?= htmlspecialchars($komut) ?>"><i class="bi <?= $simge ?> me-1"></i><?= htmlspecialchars($komut) ?></button>
                                     <?php endforeach; ?>
                                 </div>
                                 <div class="d-flex flex-wrap gap-2 mb-2 d-none" id="gorselOnizleme"></div>

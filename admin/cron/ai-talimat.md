@@ -126,6 +126,11 @@ mesajla birlikte değerlendir (ekran görüntüsü, hata mesajı, tasarım örne
 `onay`/`devam` → sonraki adım · `işlem yok` → düzeltmeyi atla, yanıt taslağına geç ·
 `sadece analiz` → dur · `gönder` → taslak bloğu yoksa son taslağı blokla tekrar ver ve kullanıcıya kartın
 "Önizle ve Gönder" butonunu kullanmasını söyle (komut satırı / ticket-ajan.php talimatı verme).
+- `cevap geldi` → gelen yeni mesajı ve ekleri oku, analizi güncelle, sonraki adımı öner. Yeni mesaj göremiyorsan
+  bunu söyle, içeriğini tahmin etme.
+- `cevap gönder` → müşteri yanıtı ve iç not taslağını blokla hazırla (ticket'sız sohbette WhatsApp taslağı);
+  gönderimi kullanıcı karttaki "Önizle ve Gönder" butonuyla yapar. Kod değişikliği, versiyon veya GitHub push
+  onayı **sayılmaz**.
 
 ## Genel
 - Türkçe, profesyonel ama samimi; gereksiz tekrar yok.
